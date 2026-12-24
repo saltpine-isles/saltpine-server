@@ -1,0 +1,7 @@
+Saltpine server
+Copyright 2026 Mechanacor3 (https://github.com/saltpine-isles)
+
+Licensed under the Apache License 2.0: LICENSE beside this file.
+
+The game it hands out comes from two other repositories. The engine (engine/) is under the same license. The art part (art/)
+is not: it is under the PolyForm Noncommercial License 1.0.0, see LICENSE.md and NOTICE.txt there.

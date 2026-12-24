@@ -1,0 +1,14 @@
+name: Test
+on: [push, pull_request]
+permissions: {contents: read}
+jobs:
+  server:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with: {submodules: true}
+      - uses: actions/setup-node@v4
+        with: {node-version: 22}
+      - run: node engine/tools/join.mjs site art && node test/server.mjs
+      - run: docker compose up -d --build --wait && curl -fsS http://localhost:8742/api/hello

@@ -1,0 +1,16 @@
+# docker compose up -d --build, then http://localhost:8742
+# Others get in once .env says so: see README.md
+services:
+  saltpine:
+    build: .
+    restart: unless-stopped
+    ports: ["${OPEN_ON:-127.0.0.1}:${OPEN_PORT:-8742}:8742"]
+    environment: [HOSTS, FROM, WORD, PROXY, OFFER, BRING]
+    volumes:
+      - world:/data
+      - ./packs:/app/packs:ro
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+volumes:
+  world:

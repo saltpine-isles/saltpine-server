@@ -1,0 +1,8 @@
+[submodule "engine"]
+	path = engine
+	url = https://github.com/saltpine-isles/saltpine.git
+	branch = main
+[submodule "art"]
+	path = art
+	url = https://github.com/saltpine-isles/saltpine-art.git
+	branch = main
