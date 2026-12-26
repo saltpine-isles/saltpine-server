@@ -34,7 +34,7 @@ and run `docker compose up -d` again. Players open `http://gamebox.local:8742`, 
 | `OFFER` | What there is besides the board: `above,walk,workshop,wardrobe`. Also `games` |
 | `ART=0` | The base game alone, without the art part and its license |
 | `BRING=0` | Nobody may bring worlds from files |
-| `SEA` | How far a world may grow, in stretches of sea across: `1`, `2`, `4` (if you say nothing) or `8`. With all of it opened, 4 × 4 has about 300 islands and 8 × 8 about 1,200; the larger one takes about three times the processor time and is too much for a very small machine |
+| `SEA` | How far a world may grow, in stretches of sea across: `1`, `2` or `4` (if you say nothing), which has about 300 islands with all of it opened. New worlds go no further; `8` only lets in the files of worlds begun when 8 × 8 could still be chosen |
 | `OPEN_PORT` | Another port than 8742 |
 
 **On the internet**, put it behind a proxy that does https, such as Caddy, and set `WORD`, `PROXY=1` and `HOSTS`. Everybody who gets in can load, start and delete worlds and change any design, so share the word with friends only.
