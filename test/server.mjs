@@ -47,11 +47,11 @@ on=await start({WORD:'periwinkle',HOSTS:'Gamebox.local',FROM:'10.0.0.0/8'})
 assert.equal((await raw('/',{Host:'gamebox.local:'+PORT})).status,401);assert.equal((await fetch(at+'/api/worlds')).status,401);assert.equal((await fetch(at+'/js/config.mjs')).status,401);assert.equal((await fetch(at+'/api/hello')).status,200)
 const enter=(word,h={Origin:at})=>fetch(at+'/enter',{method:'POST',redirect:'manual',headers:{'Content-Type':'application/x-www-form-urlencoded',...h},body:'word='+word})
 assert.equal((await enter('wrong')).status,401);const good=await enter('periwinkle');assert.equal(good.status,303);const Cookie=good.headers.get('set-cookie').split(';')[0]
-const L=await (await fetch(at+'/api/worlds',{headers:{Cookie}})).json();assert.equal(L.current.companies[0].name,'Two Friends');assert.equal(L.saves[0].name,'Good Day')
+const L=await (await fetch(at+'/api/worlds',{headers:{Cookie}})).json();assert.equal(L.current.companies[0].name,'Two Friends');assert.equal(L.saves[0].name,'Good Day');assert.equal(L.most,4)
 assert.equal((await fetch(at+'/api/worlds',{headers:{Cookie:'saltpine=wrong'}})).status,401)
 for(let k=0;k<25;k++)await enter('no'+k);assert.equal((await enter('periwinkle')).status,429,'guessing is slowed down')
 await on.stop()
 on=await start({FROM:'10.0.0.0/8',PROXY:'1'});assert.equal((await raw('/',{Host:'localhost','X-Forwarded-For':'10.1.2.3, 8.8.8.8'})).status,403);assert.equal((await raw('/',{Host:'localhost','X-Forwarded-For':'8.8.8.8, 10.1.2.3'})).status,200);await on.stop()
 // --- the base game alone
-on=await start({ART:'0'});assert.match(await (await fetch(at+'/js/config.mjs')).text(),/^export const art=null$/m);for(const p of ['/walk','/art/LICENSE.md'])assert.equal((await fetch(at+p)).status,404,p);assert.equal((await fetch(at+'/api/worlds')).status,200);await on.stop()
+on=await start({ART:'0',SEA:'2'});assert.equal((await (await fetch(at+'/api/worlds')).json()).most,2);assert.match(await (await fetch(at+'/js/config.mjs')).text(),/^export const art=null$/m);for(const p of ['/walk','/art/LICENSE.md'])assert.equal((await fetch(at+p)).status,404,p);assert.equal((await fetch(at+'/api/worlds')).status,200);await on.stop()
 fs.rmSync(tmp,{recursive:true});console.log('The server holds')

@@ -32,7 +32,7 @@ const build=sum.update(JSON.stringify([packs,OFFER])).digest('hex').slice(0,10)
 for(const [f,d] of files)files.set(f,{d,z:/\.(html|mjs|json|svg)$/.test(f)?gzipSync(d):null,type:kinds[path.extname(f)],tag:'"'+createHash('sha256').update(d).digest('hex').slice(0,16)+'"'})
 
 // --- the world ---------------------------------------------------------------------------------------------------------
-const host=new Host(fileStore(DATA),{bring:E.BRING!='0',code:build,kit:ART?(await import('./site/art/js/kit.mjs')).kit:null});host.start()
+const host=new Host(fileStore(DATA),{bring:E.BRING!='0',most:+(E.SEA||4),code:build,kit:ART?(await import('./site/art/js/kit.mjs')).kit:null});host.start()
 for(const q of ['SIGTERM','SIGINT'])process.on(q,()=>{host.save();process.exit(0)}) // stopping keeps everything up to that moment
 
 // --- who may come in ---------------------------------------------------------------------------------------------------
