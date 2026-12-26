@@ -38,6 +38,8 @@ and run `docker compose up -d` again. Players open `http://gamebox.local:8742`, 
 
 **On the internet**, put it behind a proxy that does https, such as Caddy, and set `WORD`, `PROXY=1` and `HOSTS`. Everybody who gets in can load, start and delete worlds and change any design, so share the word with friends only.
 
+**No computer that can stay on?** [GOOGLE-CLOUD.md](GOOGLE-CLOUD.md) sets up a server of your own on Google's free machine, https included. We have done it once, with a domain; the page says what has not been tried yet.
+
 ## What it keeps
 
 Everything is JSON files in `/data` (the volume `world`): `world.json` is the world being played, `saves/` and `autosave/` the others, `designs/` and `people/` what was made in the workshop and the wardrobe. To back it up, copy the folder. The clock stands still while nobody is watching.
