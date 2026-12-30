@@ -2,7 +2,8 @@
 !engine/site
 !engine/tools/join.mjs
 !art/art
-!server.mjs
-!files.mjs
+!Cargo.toml
+!Cargo.lock
+!src
 !LICENSE
 !NOTICE

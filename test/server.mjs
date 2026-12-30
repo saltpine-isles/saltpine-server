@@ -1,4 +1,5 @@
 // Needs the game in site/: node engine/tools/join.mjs site art
+//   cargo build --release && node engine/tools/join.mjs site art && node test/server.mjs     (SERVER: another binary)
 // The server from outside: who gets in, what it takes, and what is still there after it was stopped.
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
@@ -8,7 +9,7 @@ import http from 'node:http'
 import {spawn} from 'node:child_process'
 const tmp=fs.mkdtempSync(path.join(os.tmpdir(),'saltpine-')),PORT=18742,at='http://localhost:'+PORT,root=path.resolve(import.meta.dirname,'..')
 async function start(env={}){
- const p=spawn(process.execPath,[path.join(root,'server.mjs')],{env:{PATH:process.env.PATH,PORT,DATA:tmp+'/data',PACKS:tmp+'/packs',...env},stdio:['ignore','pipe','inherit']})
+ const p=spawn(process.env.SERVER||path.join(root,'target/release/saltpine-server'),[],{cwd:root,env:{PATH:process.env.PATH,PORT,DATA:tmp+'/data',PACKS:tmp+'/packs',...env},stdio:['ignore','pipe','inherit']})
  await new Promise((yes,no)=>{p.stdout.on('data',d=>/ on http/.test(d)&&yes());p.on('exit',c=>no(Error('the server ended: '+c)))})
  return {stop:()=>new Promise(r=>{p.removeAllListeners('exit');p.on('exit',r);p.kill('SIGTERM')})}
 }
@@ -54,4 +55,30 @@ await on.stop()
 on=await start({FROM:'10.0.0.0/8',PROXY:'1'});assert.equal((await raw('/',{Host:'localhost','X-Forwarded-For':'10.1.2.3, 8.8.8.8'})).status,403);assert.equal((await raw('/',{Host:'localhost','X-Forwarded-For':'8.8.8.8, 10.1.2.3'})).status,200);await on.stop()
 // --- the base game alone
 on=await start({ART:'0',SEA:'2'});assert.equal((await (await fetch(at+'/api/worlds')).json()).most,2);assert.match(await (await fetch(at+'/js/config.mjs')).text(),/^export const art=null$/m);for(const p of ['/walk','/art/LICENSE.md'])assert.equal((await fetch(at+p)).status,404,p);assert.equal((await fetch(at+'/api/worlds')).status,200);await on.stop()
+// --- fog, and whose company is whose: two browsers, each with its own cookie
+fs.rmSync(tmp+'/data',{recursive:true});on=await start()
+const browser=async()=>{
+ const r=await fetch(at+'/'),set=r.headers.getSetCookie().find(c=>c.startsWith('saltpine-me='));assert.match(set,/^saltpine-me=[0-9a-f]{64}; Path=\/; HttpOnly; SameSite=Lax; Max-Age=/);const Cookie=set.split(';')[0]
+ return {Cookie,full:()=>hear('events',m=>m.full,{Cookie}).then(m=>m.full),post:async(p,o)=>{const r=await send(p,o,{Cookie}),t=await r.text();return r.ok?JSON.parse(t):{status:r.status,error:t}}}
+}
+const lit=w=>{let n=0;for(let k=0;k<w.t.runs.length;k+=2)if(w.t.runs[k]!='?')n+=w.t.runs[k+1];return n}
+const ann=await browser(),ben=await browser(),eve=await browser();assert.notEqual(ann.Cookie,ben.Cookie)
+assert.equal((await fetch(at+'/',{headers:{Cookie:ann.Cookie}})).headers.getSetCookie()[0].split(';')[0],ann.Cookie,'a browser keeps its secret')
+assert.equal(lit(await ann.full()),0)
+const A=(await ann.post('act',{kind:'join',name:'Ann',village:true})).id,B=(await ben.post('act',{kind:'join',name:'Ben'})).id,a=await ann.full(),b=await ben.full(),e=await eve.full()
+assert.deepEqual([a.you,b.you,e.you],[A,B,null]);assert.ok(lit(a)>100&&lit(b)>100);assert.equal(lit(e),0);assert.notDeepEqual(a.t,b.t);assert.ok(Object.keys(a.b).length>3);assert.equal(Object.keys(b.b).filter(i=>i in a.b).length,0,'Ben sees nothing of Ann’s village')
+assert.equal((await ben.post('act',{kind:'style',style:'nordic',who:A})).status,400);assert.equal((await ben.post('act',{kind:'pick',who:A})).status,400)
+for(const p of ['worlds/current','files/current'])assert.equal((await fetch(at+'/api/'+p,{headers:{Cookie:ben.Cookie}})).status,403,p)
+const {code}=await ann.post('act',{kind:'code',who:A});assert.equal((await eve.post('act',{kind:'pick',who:A,code})).id,A);assert.equal((await eve.full()).you,A)
+// out for a walk: Ben is not told where Ann is, on an island he has not seen; Eve, of the same company, is
+{const hall=+Object.keys(a.b).find(i=>a.b[i].n=='hall'),w=Math.sqrt(a.t.runs.reduce((n,v,k)=>k%2?n+v:n,0)),spot=[hall%w+.5,Math.floor(hall/w)+.5,0,0,0]
+ const people=await (await fetch(at+'/api/people')).json();assert.ok(Array.isArray(people))
+ const heard=(who,id)=>{const l=[],stop=new AbortController();const done=(async()=>{const r=await fetch(at+'/api/events?walk='+id,{signal:stop.signal,headers:{Cookie:who.Cookie}});let t='';for await(const d of r.body.pipeThrough(new TextDecoderStream())){t+=d;const q=t.split('\n\n');t=q.pop();for(const m of q)if(m.startsWith('event: walk'))l.push(JSON.parse(m.slice(m.indexOf('data: ')+6)))}})().catch(()=>{});return {l,stop:()=>{stop.abort();return done}}}
+ const la=heard(ann,'wannannann'),lb=heard(ben,'wbenbenben'),le=heard(eve,'weveeveeve');await new Promise(r=>setTimeout(r,400))
+ const out=await send('walk',{id:'wannannann',at:spot,who:{name:'Ann',look:{}}},{Cookie:ann.Cookie});assert.equal(out.status,204,await out.text());await new Promise(r=>setTimeout(r,400))
+ assert.ok(le.l.some(m=>m.at.wannannann),'Eve sees her');assert.ok(lb.l.length&&!lb.l.some(m=>m.at.wannannann),'Ben does not');await Promise.all([la.stop(),lb.stop(),le.stop()])
+}
+await on.stop();{const w=JSON.parse(fs.readFileSync(tmp+'/data/world.json'));assert.deepEqual(Object.keys(w.charts),[A,B]);assert.ok(!JSON.stringify(w).includes(ann.Cookie.slice(12)),'the secret itself is written nowhere')}
+on=await start();assert.equal((await ben.full()).you,B,'still his after a restart');await on.stop()
+on=await start({FOG:'0'});assert.deepEqual((await ann.full()).t,(await ben.full()).t,'without fog all share one chart');assert.equal((await fetch(at+'/api/worlds/current')).status,200);assert.ok(!(await (await fetch(at+'/api/worlds/current')).text()).includes(code));await on.stop()
 fs.rmSync(tmp,{recursive:true});console.log('The server holds')

@@ -10,9 +10,17 @@ docker compose up -d --build
 
 Then open http://localhost:8742. A ZIP download will not do: it leaves the submodules out.
 
-Without Docker, with Node 22 or later: `node engine/tools/join.mjs site art && node server.mjs`.
+Without Docker, with a current Rust, and Node 22 to put the game together: `node engine/tools/join.mjs site art && cargo run --release`.
 
 To update: `git pull --recurse-submodules`, then `docker compose up -d --build` again. Open pages notice and reload.
+
+## Fog, and whose company is whose
+
+Every company has a chart of its own. You see the islands, towns and ships where your own ships have been, and nothing of what others have found. A place once charted stays in sight for good. The Great Beacon is the exception: wherever it is laid, everyone sees it.
+
+A company belongs to the browser that founded it. **Company → Play it elsewhere** shows its code, which lets another browser play it too, and lets you back in if yours forgets. Write it down. A new code sends every other browser out.
+
+A world from before all this keeps going: each company starts with a copy of the chart they shared, and belongs to whoever takes it first. Whole worlds cannot be downloaded while there is fog, because a file shows everything; they are in `/data` for whoever runs the server.
 
 ## Letting others in
 
@@ -33,11 +41,13 @@ and run `docker compose up -d` again. Players open `http://gamebox.local:8742`, 
 | `PROXY=1` | It stands behind a proxy of yours: take visitors' addresses from the last entry of `X-Forwarded-For` |
 | `OFFER` | What there is besides the board: `above,walk,workshop,wardrobe`. Also `games` |
 | `ART=0` | The base game alone, without the art part and its license |
+| `FOG=0` | One chart for everybody, as it was before. Turning fog off forgets the separate charts |
+| `TAKE=1` | Worlds may be downloaded as files even though there is fog |
 | `BRING=0` | Nobody may bring worlds from files |
 | `SEA` | How far a world may grow, in stretches of sea across: `1`, `2` or `4` (if you say nothing), which has about 300 islands with all of it opened. New worlds go no further; `8` only lets in the files of worlds begun when 8 × 8 could still be chosen |
 | `OPEN_PORT` | Another port than 8742 |
 
-**On the internet**, put it behind a proxy that does https, such as Caddy, and set `WORD`, `PROXY=1` and `HOSTS`. Everybody who gets in can load, start and delete worlds and change any design, so share the word with friends only.
+**On the internet**, put it behind a proxy that does https, such as Caddy, and set `WORD`, `PROXY=1` and `HOSTS`. Everybody who gets in can load, start and delete worlds and change any design, so share the word with friends only. Fog does not change that, and nothing stops somebody from founding a second company to see another corner of the sea.
 
 **No computer that can stay on?** [GOOGLE-CLOUD.md](GOOGLE-CLOUD.md) sets up a server of your own on Google's free machine, https included. We have done it once, with a domain; the page says what has not been tried yet.
 
@@ -47,9 +57,13 @@ Everything is JSON files in `/data` (the volume `world`): `world.json` is the wo
 
 Folders with extra art go into `packs/`: see [ART-PACKS.md](https://github.com/saltpine-isles/saltpine-art/blob/main/docs/ART-PACKS.md).
 
+## How it is made
+
+The server is Rust: who gets in, the files, the lines to open pages, storage. The rules of the game are the engine's JavaScript, the same files the browser runs, in V8 on a thread of their own (`src/game.rs`). So there is one set of rules, and a change to the engine needs none here.
+
 ## Tests
 
-`node engine/tools/join.mjs site art && node test/server.mjs` checks who gets in, what the server takes, and what is still there after it was stopped.
+`cargo test --release`, and `cargo build --release && node engine/tools/join.mjs site art && node test/server.mjs`, which checks who gets in, what the server takes, and what is still there after it was stopped.
 
 ## License
 

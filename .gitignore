@@ -4,5 +4,6 @@ node_modules/
 .env
 /data/
 /site/
+/target/
 /packs/*
 !/packs/README.md
