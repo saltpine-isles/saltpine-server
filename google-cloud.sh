@@ -27,7 +27,7 @@ cat >"$D/start.sh" <<'INNER'
 # Runs at every start of the machine: fetches the newest public Saltpine, builds it, and puts it behind Caddy with https
 set -uo pipefail
 meta(){ curl -sf -H 'Metadata-Flavor: Google' "http://metadata.google.internal/computeMetadata/v1/instance/$1"; }
-if [ ! -f /swap ]; then fallocate -l 2G /swap && chmod 600 /swap && mkswap /swap; fi; swapon /swap 2>/dev/null
+if [ ! -f /swap ]; then fallocate -l 1G /swap && chmod 600 /swap && mkswap /swap; fi; swapon /swap 2>/dev/null
 export DEBIAN_FRONTEND=noninteractive
 until command -v docker >/dev/null && command -v git >/dev/null; do apt-get update -q; apt-get install -yq docker.io git unattended-upgrades || sleep 20; done
 NAME=$(meta attributes/name-on-the-web); WORD=$(meta attributes/word); IP=$(meta network-interfaces/0/access-configs/0/external-ip); export WORD
@@ -69,7 +69,7 @@ if ! has compute instances describe saltpine --zone "$Z"; then
 fi
 g compute disks describe saltpine --zone "$Z" --format='value(resourcePolicies)' | grep -q saltpine-nightly || g compute disks add-resource-policies saltpine --zone="$Z" --resource-policies=saltpine-nightly
 echo
-echo "The machine is there and sets itself up, which takes a good while: it builds the server on a small machine, so allow an hour. Its address: $IP"
+echo "The machine is there and sets itself up, which takes a good while: it builds the server on a small machine, so allow half an hour. Its address: $IP"
 if [ -n "$NAME" ] && [ "$(curl -s "https://dns.google/resolve?name=$NAME&type=A" | grep -cF "\"$IP\"")" = 0 ]; then
  echo "NOW ADD THIS DNS RECORD where your domain is looked after:"
  echo "   type A    name $NAME    value $IP"

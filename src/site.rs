@@ -1,7 +1,12 @@
 //! The game's files, read once: whoever plays gets the version that runs here, whatever happens to the folder.
-use flate2::{Compression, write::GzEncoder};
-use sha2::{Digest, Sha256};
-use std::{collections::{BTreeMap, HashMap}, fs, io::Write, path::Path};
+use crate::hex;
+use hmac_sha256::Hash;
+use std::{
+    collections::{BTreeMap, HashMap},
+    fs,
+    path::Path,
+    sync::Arc,
+};
 
 pub fn kind(path: &str) -> Option<&'static str> {
     Some(match path.rsplit_once('.')?.1 {
@@ -17,8 +22,9 @@ pub fn kind(path: &str) -> Option<&'static str> {
     })
 }
 pub struct Page {
-    pub plain: axum::body::Bytes,
-    pub zipped: Option<axum::body::Bytes>,
+    pub plain: Arc<[u8]>,
+    /// The same, made small when the image was built (Dockerfile): a file beside it that ends in .gz
+    pub zipped: Option<Arc<[u8]>>,
     pub kind: &'static str,
     pub tag: String,
 }
@@ -28,9 +34,6 @@ pub struct Site {
     pub build: String,
     pub art: bool,
     sources: HashMap<String, String>,
-}
-pub fn hex(b: &[u8]) -> String {
-    b.iter().map(|b| format!("{b:02x}")).collect()
 }
 fn walk(root: &Path, dir: &str, out: &mut BTreeMap<String, Vec<u8>>) -> std::io::Result<()> {
     for e in fs::read_dir(root.join(dir))? {
@@ -42,11 +45,18 @@ fn walk(root: &Path, dir: &str, out: &mut BTreeMap<String, Vec<u8>>) -> std::io:
         let name = format!("{dir}{file}");
         if e.path().is_dir() {
             walk(root, &format!("{name}/"), out)?
-        } else if kind(&name).is_some() {
+        } else if kind(name.strip_suffix(".gz").unwrap_or(&name)).is_some() {
             out.insert(name, fs::read(e.path())?);
         }
     }
     Ok(())
+}
+/// Names that need no care when they are written into a script
+pub fn is_word(d: &str) -> bool {
+    !d.is_empty() && d.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+fn words(l: impl Iterator<Item = String>) -> String {
+    format!("[{}]", l.map(|w| format!("\"{w}\"")).collect::<Vec<_>>().join(","))
 }
 impl Site {
     pub fn read(root: &Path, packs: &Path, art: bool, offer: &[String]) -> Result<Self, String> {
@@ -56,15 +66,22 @@ impl Site {
         if !art {
             files.retain(|f, _| !f.starts_with("art/"));
         }
+        let mut small: BTreeMap<String, Vec<u8>> = files.extract_if(.., |f, _| f.ends_with(".gz")).map(|(f, d)| (f[..f.len() - 3].to_owned(), d)).collect();
+        small.remove("js/config.mjs"); // it is about to change
         let mut names: Vec<String> = fs::read_dir(packs).into_iter().flatten().flatten().filter_map(|e| e.file_name().into_string().ok())
-            .filter(|d| is_pack(d) && packs.join(d).join("pack.json").exists()).collect();
+            .filter(|d| is_word(d) && packs.join(d).join("pack.json").exists()).collect();
         names.sort();
-        let mut sum = Sha256::new();
+        if let Some(w) = offer.iter().find(|w| !is_word(w)) {
+            return Err(format!("OFFER: {w} is nothing the game has"));
+        }
+        let (packs, offer) = (words(names.iter().map(|p| p.to_owned())), words(offer.iter().cloned()));
+        let mut sum = Hash::new();
         for (f, d) in &files {
             sum.update(f);
             sum.update(d);
         }
-        sum.update(serde_json::json!([names, offer]).to_string());
+        sum.update(&packs);
+        sum.update(&offer);
         let build = hex(&sum.finalize())[..10].to_owned();
         let sources = files.iter().filter(|(f, _)| f.ends_with(".mjs")).filter_map(|(f, d)| Some((f.clone(), String::from_utf8(d.clone()).ok()?))).collect();
 
@@ -72,11 +89,11 @@ impl Site {
         let conf = files.get_mut("js/config.mjs").ok_or("The game has no config.mjs")?;
         let mut t = String::from_utf8_lossy(conf).into_owned();
         for (k, v) in [
-            ("server", serde_json::json!("api/")),
-            ("art", if art { serde_json::json!("art/js/") } else { serde_json::Value::Null }),
-            ("packs", names.iter().map(|p| format!("packs/{p}")).collect()),
-            ("offer", offer.iter().cloned().collect()),
-            ("build", serde_json::json!(build)),
+            ("server", "\"api/\"".into()),
+            ("art", if art { "\"art/js/\"" } else { "null" }.into()),
+            ("packs", words(names.iter().map(|p| format!("packs/{p}")))),
+            ("offer", offer),
+            ("build", format!("\"{build}\"")),
         ] {
             let start = format!("export const {k}=");
             let from = if t.starts_with(&start) { 0 } else { t.find(&format!("\n{start}")).ok_or(format!("config.mjs has no {k}"))? + 1 };
@@ -86,13 +103,8 @@ impl Site {
         *conf = t.into_bytes();
 
         let pages = files.into_iter().map(|(f, d)| {
-            let tag = format!("\"{}\"", &hex(&Sha256::digest(&d))[..16]);
-            let zipped = matches!(f.rsplit_once('.').unwrap().1, "html" | "mjs" | "json" | "svg").then(|| {
-                let mut z = GzEncoder::new(vec![], Compression::default());
-                z.write_all(&d).unwrap();
-                z.finish().unwrap().into()
-            });
-            (format!("/{f}"), Page { zipped, kind: kind(&f).unwrap(), tag, plain: d.into() })
+            let tag = format!("\"{}\"", &hex(&Hash::hash(&d))[..16]);
+            (format!("/{f}"), Page { zipped: small.remove(&f).map(Into::into), kind: kind(&f).unwrap(), tag, plain: d.into() })
         }).collect();
         Ok(Self { pages, packs: names, build, art, sources })
     }
@@ -100,7 +112,4 @@ impl Site {
     pub fn source(&self, path: &str) -> Option<String> {
         self.sources.get(path).cloned()
     }
-}
-pub fn is_pack(d: &str) -> bool {
-    !d.is_empty() && d.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }

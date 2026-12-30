@@ -50,7 +50,18 @@ const enter=(word,h={Origin:at})=>fetch(at+'/enter',{method:'POST',redirect:'man
 assert.equal((await enter('wrong')).status,401);const good=await enter('periwinkle');assert.equal(good.status,303);const Cookie=good.headers.get('set-cookie').split(';')[0]
 const L=await (await fetch(at+'/api/worlds',{headers:{Cookie}})).json();assert.equal(L.current.companies[0].name,'Two Friends');assert.equal(L.saves[0].name,'Good Day');assert.equal(L.most,4)
 assert.equal((await fetch(at+'/api/worlds',{headers:{Cookie:'saltpine=wrong'}})).status,401)
-for(let k=0;k<25;k++)await enter('no'+k);assert.equal((await enter('periwinkle')).status,429,'guessing is slowed down')
+for(let k=0;k<25;k++)await enter('no'+k);assert.equal((await enter('periwinkle')).status,429,'guessing is slowed down');assert.equal((await fetch(at+'/api/worlds',{headers:{Cookie}})).status,200,'but not for who is in already')
+// before the word there is nothing to be had: no name of a file, no version, no world, and no cookie but the pass
+for(const p of ['/','/js/config.mjs','/nothing','/art/js/kit.mjs','/packs/mine/art/a.webp','/api/worlds','/api/events','/api/../x','/%2e%2e/x']){const r=await raw(p,{Host:'localhost:'+PORT});assert.equal(r.status,401,p);assert.equal(r.headers['set-cookie'],undefined);assert.ok(!r.text.includes(build)&&!/mjs|Two Friends/.test(r.text))}
+for(const h of [{Origin:at},{}])assert.ok([401,403].includes((await raw('/api/act',{Host:'localhost:'+PORT,...h},'POST',join)).status))
+assert.match((await raw('/',{Host:'localhost'})).headers['content-security-policy'],/^default-src 'none'/)
+await on.stop()
+// the pass outlives a restart and not a change of the word; a proxy's https makes for stricter cookies
+on=await start({WORD:'periwinkle'});assert.equal((await fetch(at+'/api/worlds',{headers:{Cookie}})).status,200);await on.stop();assert.equal(fs.statSync(tmp+'/data/door.key').mode&0o777,0o600)
+on=await start({WORD:'honeysuckle'});assert.equal((await fetch(at+'/api/worlds',{headers:{Cookie}})).status,401);await on.stop()
+on=await start({WORD:'periwinkle',PROXY:'1'})
+const knock=(word,ip)=>raw('/enter',{Host:'localhost:'+PORT,Origin:'https://localhost:'+PORT,'X-Forwarded-For':'1.1.1.1, '+ip,'Content-Type':'application/x-www-form-urlencoded'},'POST','word='+word)
+assert.equal((await knock('x'.repeat(3000),'5.5.5.5')).status,400,'nobody reads that much');for(let k=0;k<15;k++)await knock('no','6.6.6.6');assert.equal((await knock('periwinkle','6.6.6.6')).status,429);const in_=await knock('periwinkle','7.7.7.7');assert.equal(in_.status,303,'a stranger who guesses shuts nobody else out');assert.match(in_.headers['set-cookie'][0],/^__Host-saltpine=[0-9a-f]{64}; Path=\/; HttpOnly; SameSite=Lax; Max-Age=31536000; Secure$/);assert.match(in_.headers['strict-transport-security'],/max-age/)
 await on.stop()
 on=await start({FROM:'10.0.0.0/8',PROXY:'1'});assert.equal((await raw('/',{Host:'localhost','X-Forwarded-For':'10.1.2.3, 8.8.8.8'})).status,403);assert.equal((await raw('/',{Host:'localhost','X-Forwarded-For':'8.8.8.8, 10.1.2.3'})).status,200);await on.stop()
 // --- the base game alone
@@ -59,7 +70,7 @@ on=await start({ART:'0',SEA:'2'});assert.equal((await (await fetch(at+'/api/worl
 fs.rmSync(tmp+'/data',{recursive:true});on=await start()
 const browser=async()=>{
  const r=await fetch(at+'/'),set=r.headers.getSetCookie().find(c=>c.startsWith('saltpine-me='));assert.match(set,/^saltpine-me=[0-9a-f]{64}; Path=\/; HttpOnly; SameSite=Lax; Max-Age=/);const Cookie=set.split(';')[0]
- return {Cookie,full:()=>hear('events',m=>m.full,{Cookie}).then(m=>m.full),post:async(p,o)=>{const r=await send(p,o,{Cookie}),t=await r.text();return r.ok?JSON.parse(t):{status:r.status,error:t}}}
+ return {Cookie,full:()=>hear('events',m=>m.full,{Cookie}).then(m=>({...m.full,...m.own})),post:async(p,o)=>{const r=await send(p,o,{Cookie}),t=await r.text();return r.ok?JSON.parse(t):{status:r.status,error:t}}}
 }
 const lit=w=>{let n=0;for(let k=0;k<w.t.runs.length;k+=2)if(w.t.runs[k]!='?')n+=w.t.runs[k+1];return n}
 const ann=await browser(),ben=await browser(),eve=await browser();assert.notEqual(ann.Cookie,ben.Cookie)
@@ -78,7 +89,11 @@ const {code}=await ann.post('act',{kind:'code',who:A});assert.equal((await eve.p
  const out=await send('walk',{id:'wannannann',at:spot,who:{name:'Ann',look:{}}},{Cookie:ann.Cookie});assert.equal(out.status,204,await out.text());await new Promise(r=>setTimeout(r,400))
  assert.ok(le.l.some(m=>m.at.wannannann),'Eve sees her');assert.ok(lb.l.length&&!lb.l.some(m=>m.at.wannannann),'Ben does not');await Promise.all([la.stop(),lb.stop(),le.stop()])
 }
-await on.stop();{const w=JSON.parse(fs.readFileSync(tmp+'/data/world.json'));assert.deepEqual(Object.keys(w.charts),[A,B]);assert.ok(!JSON.stringify(w).includes(ann.Cookie.slice(12)),'the secret itself is written nowhere')}
+await on.stop();{const w=JSON.parse(fs.readFileSync(tmp+'/data/world.json'));assert.deepEqual(Object.keys(w.charts),[A,B]);const keys=fs.readFileSync(tmp+'/data/keys.json','utf8');assert.ok(keys.includes(code)&&!JSON.stringify(w).includes(code)&&!keys.includes(ann.Cookie.slice(12)));assert.ok(!JSON.stringify(w).includes(ann.Cookie.slice(12)),'the secret itself is written nowhere')}
 on=await start();assert.equal((await ben.full()).you,B,'still his after a restart');await on.stop()
 on=await start({FOG:'0'});assert.deepEqual((await ann.full()).t,(await ben.full()).t,'without fog all share one chart');assert.equal((await fetch(at+'/api/worlds/current')).status,200);assert.ok(!(await (await fetch(at+'/api/worlds/current')).text()).includes(code));await on.stop()
+// --- a world that breaks the game does so three times, and then steps aside for the last one that did not
+{const W=tmp+'/data/world.json',good=JSON.parse(fs.readFileSync(W)),bad=structuredClone(good);fs.mkdirSync(tmp+'/data/autosave',{recursive:true});fs.writeFileSync(tmp+'/data/autosave/before-20261230.json',JSON.stringify({...good,name:'The last good one'}));bad.merchant.calls=[-1];bad.merchant.path=[];bad.merchant.wait=0;bad.name='Broken';fs.writeFileSync(W,JSON.stringify(bad))
+ for(let k=0;k<3;k++){const p=spawn(process.env.SERVER||path.join(root,'target/release/saltpine-server'),[],{cwd:root,env:{PATH:process.env.PATH,PORT,DATA:tmp+'/data',FOG:'0'},stdio:['ignore','pipe','ignore']});await new Promise(r=>p.stdout.on('data',d=>/ on http/.test(d)&&r()));const s=new AbortController();fetch(at+'/api/events',{signal:s.signal}).then(async r=>{for await(const _ of r.body);}).catch(()=>{});assert.equal(await new Promise(r=>p.on('exit',r)),1);s.abort()}
+ on=await start({FOG:'0'});const L=await (await fetch(at+'/api/worlds')).json();assert.equal(L.current.name,'The last good one');assert.ok(L.autosaves.some(w=>w.name=='Broken'),'nothing is lost');await on.stop()}
 fs.rmSync(tmp,{recursive:true});console.log('The server holds')

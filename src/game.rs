@@ -1,21 +1,24 @@
-//! The world, on a thread of its own. The rules are the engine's JavaScript, the very files the browsers get, run by V8;
-//! everything around them is Rust. The thread keeps the clock and takes what the web side sends it, one thing at a time.
-use crate::{site::Site, store::Cabinet};
+//! The world, on a thread of its own. The rules are the engine's JavaScript, the very files the browsers get, run by
+//! QuickJS; everything around them is Rust. The thread keeps the clock and takes what the web side sends it, one thing at a
+//! time. Nothing gets here before the password (http.rs).
+use crate::{chance, site::Site, store::Cabinet};
+use rquickjs::{
+    CatchResultExt, Context, Ctx, Exception, FromJs, Function, IntoJs, Module, Object, Result, Runtime,
+    function::IntoArgs,
+    loader::{ImportAttributes, Loader, Resolver},
+    module::Declared,
+};
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     collections::HashMap,
-    sync::{Arc, atomic::{AtomicUsize, Ordering}, mpsc},
+    rc::Rc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        mpsc::{Receiver, RecvTimeoutError, Sender},
+    },
     time::{Duration, Instant},
 };
-use tokio::sync::{mpsc::UnboundedSender, oneshot};
-
-/// What went wrong in the game, in its own words
-macro_rules! trouble {
-    ($scope:expr) => {{
-        let stack = $scope.stack_trace().map(|s| s.to_rust_string_lossy($scope));
-        stack.or_else(|| $scope.exception().map(|e| e.to_rust_string_lossy($scope))).unwrap_or_else(|| "unknown trouble".into())
-    }};
-}
 
 pub struct Answer {
     pub status: u16,
@@ -30,229 +33,118 @@ pub struct Question {
 }
 /// The line to one open page. `waiting` counts the bytes it has not taken yet.
 pub struct Line {
-    pub to: UnboundedSender<String>,
+    pub to: Sender<Arc<str>>,
     pub waiting: Arc<AtomicUsize>,
 }
 pub enum Order {
-    Ask(Question, oneshot::Sender<Answer>),
+    Ask(Question, Sender<Answer>),
     Enter { id: u32, from: String, me: String, walk: String, line: Line },
     Leave(u32),
-    /// Keep everything and end; the sender hears when it is done
-    Stop(oneshot::Sender<()>),
 }
-/// Somebody whose line has been stuck for long is let go; the page comes back by itself
-const STUCK: usize = 8_000_000;
-
-struct Lent {
-    lines: HashMap<u32, Line>,
-    cabinet: Cabinet,
-    site: Arc<Site>,
-    modules: HashMap<String, v8::Global<v8::Module>>,
-    names: HashMap<std::num::NonZeroI32, String>,
-    kit: bool,
-}
-thread_local!(static LENT: RefCell<Option<Lent>> = const { RefCell::new(None) });
-fn lent<T>(f: impl FnOnce(&mut Lent) -> T) -> T {
-    LENT.with(|l| f(l.borrow_mut().as_mut().expect("the game thread")))
+pub struct Options {
+    pub bring: bool,
+    pub most: u32,
+    pub fog: bool,
+    pub take: bool,
 }
 
-/// Runs until it is told to stop. `ready` hears whether the world could be opened.
-pub fn run(
-    site: Arc<Site>,
-    cabinet: Cabinet,
-    options: serde_json::Value,
-    kit: bool,
-    orders: mpsc::Receiver<Order>,
-    ready: oneshot::Sender<Result<(), String>>,
-) {
-    let entries = cabinet.entries();
-    LENT.with(|l| {
-        *l.borrow_mut() = Some(Lent { lines: HashMap::new(), cabinet, site, modules: HashMap::new(), names: HashMap::new(), kit })
-    });
-    let platform = v8::new_default_platform(0, false).make_shared();
-    v8::V8::initialize_platform(platform);
-    v8::V8::initialize();
-    let isolate = &mut v8::Isolate::new(v8::CreateParams::default().heap_limits(0, 2 << 30));
-    v8::scope!(let handles, isolate);
-    let context = v8::Context::new(handles, Default::default());
-    let scope = &mut v8::ContextScope::new(handles, context);
+/// A page this far behind is let go; it comes back by itself
+const STUCK: usize = 4_000_000;
+/// The machine it was made for has 500 MB for all of it. A request that would need more gets an error, and the game goes on
+const MEMORY: usize = 400 << 20;
+/// Nothing the game does takes this long, unless it is caught in a loop
+const PATIENCE: Duration = Duration::from_secs(60);
 
-    if let Err(e) = open(scope, &entries, &options.to_string()) {
-        let _ = ready.send(Err(e));
-        return;
-    }
-    drop(entries);
-    let _ = ready.send(Ok(()));
+type Lines = Rc<RefCell<HashMap<u32, Line>>>;
+struct Clock(Rc<Cell<Option<Instant>>>);
 
-    let mut clocks = [("step", Duration::from_millis(500)), ("tell", Duration::from_millis(100)), ("hour", Duration::from_secs(3600))]
-        .map(|(name, every)| (name, every, Instant::now() + every));
-    loop {
-        let now = Instant::now();
-        for (name, every, next) in &mut clocks {
-            if *next <= now {
-                must(call(scope, name, &[]));
-                *next = (*next + *every).max(now);
-            }
+/// Runs until `stop` is set. `ready` hears whether the world could be opened.
+pub fn run(site: Arc<Site>, cabinet: Cabinet, options: Options, orders: Receiver<Order>, ready: Sender<std::result::Result<(), String>>, stop: &'static AtomicBool) {
+    let cabinet = Rc::new(RefCell::new(cabinet));
+    let lines = Lines::default();
+    let clock = Clock(Rc::default());
+    let rt = Runtime::new().expect("a JavaScript engine");
+    rt.set_memory_limit(MEMORY);
+    rt.set_max_stack_size(4 << 20);
+    rt.set_loader(Files(site.clone()), Files(site.clone()));
+    let until = clock.0.clone();
+    rt.set_interrupt_handler(Some(Box::new(move || until.get().is_some_and(|t| Instant::now() > t))));
+    let context = Context::full(&rt).expect("a JavaScript context");
+    context.with(|ctx| {
+        let opened = lend(&ctx, &lines, &cabinet).and_then(|()| {
+            Module::evaluate(ctx.clone(), "world.mjs", world(&site))?.finish::<()>()?;
+            let o = Object::new(ctx.clone())?;
+            o.set("bring", options.bring)?;
+            o.set("most", options.most)?;
+            o.set("fog", options.fog)?;
+            o.set("take", options.take)?;
+            o.set("code", site.build.as_str())?;
+            let entries: Vec<_> = cabinet.borrow().entries().into_iter().map(|e| (e.name, e.text, e.when)).map(Entry).collect();
+            game(&ctx, "open")?.call::<_, ()>((entries, o))
+        });
+        if let Err(e) = opened.catch(&ctx) {
+            let _ = ready.send(Err(format!("The game did not start: {e}")));
+            return;
         }
-        let next = clocks.iter().map(|c| c.2).min().unwrap();
-        match orders.recv_timeout(next.saturating_duration_since(Instant::now())) {
-            Ok(Order::Ask(q, reply)) => {
-                let answer = must(call(scope, "ask", &[q.method, &q.path, &q.body, &q.me]));
-                let (head, body) = answer.split_once('\n').unwrap_or(("[500,\"\"]", ""));
-                let (status, kind): (u16, String) = serde_json::from_str(head).unwrap_or((500, String::new()));
-                let _ = reply.send(Answer { status, kind, body: body.to_owned() });
-            }
-            Ok(Order::Enter { id, from, me, walk, line }) => {
-                lent(|l| l.lines.insert(id, line));
-                must(call(scope, "enter", &[&id.to_string(), &from, &me, &walk]));
-            }
-            Ok(Order::Leave(id)) => {
-                lent(|l| l.lines.remove(&id));
-                must(call(scope, "leave", &[&id.to_string()]));
-            }
-            Ok(Order::Stop(done)) => {
-                if let Err(e) = call(scope, "save", &[]) {
-                    eprintln!("The world could not be kept: {e}");
+        let _ = ready.send(Ok(()));
+        let call = |name: &str| clock.time::<_, ()>(&ctx, &cabinet, name, ());
+
+        let mut clocks = [("step", 500), ("tell", 100), ("hour", 3_600_000)].map(|(n, ms)| (n, Duration::from_millis(ms), Instant::now() + Duration::from_millis(ms)));
+        loop {
+            let now = Instant::now();
+            for (name, every, next) in &mut clocks {
+                if *next <= now {
+                    call(name);
+                    *next = (*next + *every).max(now);
                 }
-                lent(|l| l.cabinet.finish());
-                let _ = done.send(());
+            }
+            if stop.load(Ordering::Relaxed) {
+                call("save");
+                cabinet.borrow_mut().finish();
                 return;
             }
-            Err(mpsc::RecvTimeoutError::Timeout) => {}
-            Err(mpsc::RecvTimeoutError::Disconnected) => return,
+            let next = clocks.iter().map(|c| c.2).min().unwrap();
+            match orders.recv_timeout(next.saturating_duration_since(Instant::now())) {
+                Ok(Order::Ask(q, reply)) => {
+                    let Three(status, kind, body) = clock.time(&ctx, &cabinet, "ask", (q.method, q.path, q.body, q.me));
+                    let _ = reply.send(Answer { status, kind, body });
+                }
+                Ok(Order::Enter { id, from, me, walk, line }) => {
+                    lines.borrow_mut().insert(id, line);
+                    clock.time::<_, ()>(&ctx, &cabinet, "enter", (id, from, me, walk));
+                }
+                Ok(Order::Leave(id)) => {
+                    lines.borrow_mut().remove(&id);
+                    clock.time::<_, ()>(&ctx, &cabinet, "leave", (id,));
+                }
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => return,
+            }
         }
-    }
-}
-
-/// The game answers wrong orders by itself. What still gets here is a fault in it, and a world in an unknown state must not
-/// be kept: the server ends, and starts again from what was last kept.
-fn must(r: Result<String, String>) -> String {
-    r.unwrap_or_else(|e| {
-        eprintln!("The game tripped over itself: {e}");
-        lent(|l| l.cabinet.finish());
-        std::process::exit(1)
-    })
-}
-
-fn text<'s>(scope: &v8::PinScope<'s, '_>, s: &str) -> v8::Local<'s, v8::String> {
-    v8::String::new(scope, s).expect("a text that fits")
-}
-
-/// Calls game[name] with texts and gives back a text
-fn call(scope: &mut v8::PinScope<'_, '_>, name: &str, args: &[&str]) -> Result<String, String> {
-    v8::scope!(let scope, scope);
-    v8::tc_scope!(let scope, scope);
-    let global = scope.get_current_context().global(scope);
-    let key = text(scope, "game");
-    let game = global.get(scope, key.into()).and_then(|g| g.to_object(scope)).ok_or("no game")?;
-    let key = text(scope, name);
-    let f: v8::Local<v8::Function> = game.get(scope, key.into()).and_then(|f| f.try_into().ok()).ok_or("no such function")?;
-    let args: Vec<v8::Local<v8::Value>> = args.iter().map(|a| text(scope, a).into()).collect();
-    match f.call(scope, game.into(), &args) {
-        Some(r) => Ok(r.to_rust_string_lossy(scope)),
-        None => Err(trouble!(scope)),
-    }
-}
-
-/// Lends the game what it needs, loads the engine and opens the world
-fn open(scope: &mut v8::PinScope<'_, '_>, entries: &str, options: &str) -> Result<(), String> {
-    v8::scope!(let scope, scope);
-    v8::tc_scope!(let scope, scope);
-    let global = scope.get_current_context().global(scope);
-    let native = v8::Object::new(scope);
-    macro_rules! lend {
-        ($name:literal, $f:expr) => {
-            let f = v8::Function::new(scope, $f).unwrap();
-            let key = text(scope, $name);
-            native.set(scope, key.into(), f.into());
-        };
-    }
-    lend!("say", say);
-    lend!("keep", keep);
-    lend!("random", random);
-    lend!("log", log);
-    let key = text(scope, "native");
-    global.set(scope, key.into(), native.into());
-
-    // what browsers and Node have and bare V8 has not. Only plain data is ever cloned
-    let code = text(scope, r#"
-        globalThis.console=Object.fromEntries(['log','info','warn','error'].map(k=>[k,(...a)=>native.log(a.map(x=>x?.stack??String(x)).join(' '))]));
-        globalThis.structuredClone=o=>{
-         if(o===null||typeof o!='object')return o
-         if(Array.isArray(o)){const a=o.slice();for(let i=0;i<a.length;i++)if(a[i]!==null&&typeof a[i]=='object')a[i]=structuredClone(a[i]);return a}
-         const p=Object.getPrototypeOf(o);if(p!==Object.prototype&&p!==null)throw Error('Only plain data can be cloned here')
-         const c={};for(const k of Object.keys(o))c[k]=structuredClone(o[k]);return c
-        }
-    "#);
-    let done = v8::Script::compile(scope, code, None).and_then(|s| s.run(scope));
-    if done.is_none() {
-        return Err(trouble!(scope));
-    }
-    let Some(module) = load(scope, "world.mjs") else { return Err(trouble!(scope)) };
-    if module.instantiate_module(scope, resolve).is_none() || module.evaluate(scope).is_none() {
-        return Err(trouble!(scope));
-    }
-    if module.get_status() == v8::ModuleStatus::Errored {
-        let e = module.get_exception();
-        return Err(e.to_rust_string_lossy(scope));
-    }
-    let space = module.get_module_namespace().to_object(scope).unwrap();
-    let key = text(scope, "open");
-    let f: v8::Local<v8::Function> = space.get(scope, key.into()).unwrap().try_into().map_err(|_| "no open")?;
-    let args = [text(scope, entries).into(), text(scope, options).into()];
-    let this = v8::undefined(scope).into();
-    if f.call(scope, this, &args).is_none() {
-        return Err(trouble!(scope));
-    }
-    Ok(())
-}
-
-/// A module of the game by its path in the site, compiled once
-fn load<'s>(scope: &v8::PinScope<'s, '_>, path: &str) -> Option<v8::Local<'s, v8::Module>> {
-    if let Some(m) = lent(|l| l.modules.get(path).cloned()) {
-        return Some(v8::Local::new(scope, m));
-    }
-    let code = lent(|l| {
-        if path == "world.mjs" {
-            let kit = if l.kit { "import {kit} from './art/js/kit.mjs'" } else { "" };
-            return Some(include_str!("world.mjs").replace("/*KIT*/", kit));
-        }
-        l.site.source(path)
     });
-    let Some(code) = code else {
-        let m = text(scope, &format!("The game has no {path}"));
-        let e = v8::Exception::error(scope, m);
-        scope.throw_exception(e);
-        return None;
-    };
-    let name = text(scope, path);
-    let origin = v8::ScriptOrigin::new(scope, name.into(), 0, 0, false, 0, None, false, false, true, None);
-    let code = text(scope, &code);
-    let module = v8::script_compiler::compile_module(scope, &mut v8::script_compiler::Source::new(code, Some(&origin)))?;
-    let kept = v8::Global::new(scope, module);
-    lent(|l| {
-        l.names.insert(module.get_identity_hash(), path.to_owned());
-        l.modules.insert(path.to_owned(), kept)
-    });
-    Some(module)
 }
-fn resolve<'s>(
-    context: v8::Local<'s, v8::Context>,
-    wanted: v8::Local<'s, v8::String>,
-    _: v8::Local<'s, v8::FixedArray>,
-    from: v8::Local<'s, v8::Module>,
-) -> Option<v8::Local<'s, v8::Module>> {
-    v8::callback_scope!(unsafe scope, context);
-    // hashes may meet: then the module itself decides
-    let hash = from.get_identity_hash();
-    let near = lent(|l| l.names.get(&hash).cloned());
-    let near = near.filter(|n| lent(|l| l.modules.get(n).cloned()).is_some_and(|m| v8::Local::new(scope, m) == from)).or_else(|| {
-        let all: Vec<_> = lent(|l| l.modules.iter().map(|(n, m)| (n.clone(), m.clone())).collect());
-        all.into_iter().find(|(_, m)| v8::Local::new(scope, m) == from).map(|(n, _)| n)
-    })?;
-    let path = beside(&near, &wanted.to_rust_string_lossy(scope));
-    load(scope, &path)
+fn game<'js>(ctx: &Ctx<'js>, name: &str) -> Result<Function<'js>> {
+    ctx.globals().get::<_, Object>("game")?.get(name)
 }
+impl Clock {
+    /// Calls the game. It answers wrong orders by itself. What still goes wrong is a fault in it, and a world in an unknown
+    /// state must not be kept: the server ends, and starts again from what was last kept (store.rs, tripped).
+    fn time<'js, A: IntoArgs<'js>, R: FromJs<'js>>(&self, ctx: &Ctx<'js>, cabinet: &RefCell<Cabinet>, name: &str, args: A) -> R {
+        self.0.set(Some(Instant::now() + PATIENCE));
+        let r = game(ctx, name).and_then(|f| f.call::<A, R>(args)).catch(ctx);
+        self.0.set(None);
+        r.unwrap_or_else(|e| {
+            eprintln!("The game tripped over itself: {e}");
+            let mut c = cabinet.borrow_mut();
+            c.finish();
+            c.tripped();
+            std::process::exit(1)
+        })
+    }
+}
+
+// --- the game's files, as modules --------------------------------------------------------------------------------------
+struct Files(Arc<Site>);
 /// './b.mjs' or '../c/d.mjs', as written in the file at `near`
 fn beside(near: &str, wanted: &str) -> String {
     let mut parts: Vec<&str> = near.split('/').collect();
@@ -260,46 +152,86 @@ fn beside(near: &str, wanted: &str) -> String {
     for p in wanted.split('/') {
         match p {
             "." | "" => {}
-            ".." => { parts.pop(); }
+            ".." => {
+                parts.pop();
+            }
             p => parts.push(p),
         }
     }
     parts.join("/")
 }
-
-// --- what the game is lent ---------------------------------------------------------------------------------------------
-fn arg(scope: &v8::PinScope<'_, '_>, args: &v8::FunctionCallbackArguments, k: i32) -> String {
-    args.get(k).to_rust_string_lossy(scope)
+fn world(site: &Site) -> String {
+    include_str!("world.mjs").replace("/*KIT*/", if site.art { "import {kit} from './art/js/kit.mjs'" } else { "" })
 }
-fn say(scope: &mut v8::PinScope<'_, '_>, args: v8::FunctionCallbackArguments, _: v8::ReturnValue) {
-    let Ok(id) = arg(scope, &args, 0).parse::<u32>() else { return };
-    let (event, data) = (arg(scope, &args, 1), arg(scope, &args, 2));
-    let message = if event.is_empty() { format!("data: {data}\n\n") } else { format!("event: {event}\ndata: {data}\n\n") };
-    lent(|l| {
-        let Some(line) = l.lines.get(&id) else { return };
-        let size = message.len();
-        // dropping the line ends the answer, and its end tells the game that this page has left
-        if line.waiting.load(Ordering::Relaxed) > STUCK || line.to.send(message).is_err() {
-            l.lines.remove(&id);
-        } else {
-            line.waiting.fetch_add(size, Ordering::Relaxed);
-        }
-    })
-}
-fn keep(scope: &mut v8::PinScope<'_, '_>, args: v8::FunctionCallbackArguments, _: v8::ReturnValue) {
-    let name = arg(scope, &args, 0);
-    let what = (!args.get(1).is_null_or_undefined()).then(|| arg(scope, &args, 1));
-    if let Err(e) = lent(|l| l.cabinet.keep(name, what)) {
-        let m = text(scope, &e);
-        let e = v8::Exception::error(scope, m);
-        scope.throw_exception(e);
+impl Resolver for Files {
+    fn resolve<'js>(&mut self, _: &Ctx<'js>, near: &str, wanted: &str, _: Option<ImportAttributes<'js>>) -> Result<String> {
+        Ok(beside(near, wanted))
     }
 }
-fn random(_: &mut v8::PinScope<'_, '_>, _: v8::FunctionCallbackArguments, mut out: v8::ReturnValue) {
-    out.set_double((getrandom::u64().expect("chance") >> 11) as f64 / (1u64 << 53) as f64)
+impl Loader for Files {
+    fn load<'js>(&mut self, ctx: &Ctx<'js>, path: &str, _: Option<ImportAttributes<'js>>) -> Result<Module<'js, Declared>> {
+        match self.0.source(path) {
+            Some(code) => Module::declare(ctx.clone(), path, code),
+            None => Err(Exception::throw_message(ctx, &format!("The game has no {path}"))),
+        }
+    }
 }
-fn log(scope: &mut v8::PinScope<'_, '_>, args: v8::FunctionCallbackArguments, _: v8::ReturnValue) {
-    println!("{}", arg(scope, &args, 0))
+
+// --- what goes in and out ------------------------------------------------------------------------------------------------
+struct Entry((String, String, f64));
+impl<'js> IntoJs<'js> for Entry {
+    fn into_js(self, ctx: &Ctx<'js>) -> Result<rquickjs::Value<'js>> {
+        let a = rquickjs::Array::new(ctx.clone())?;
+        a.set(0, self.0.0)?;
+        a.set(1, self.0.1)?;
+        a.set(2, self.0.2)?;
+        a.into_js(ctx)
+    }
+}
+struct Three(u16, String, String);
+impl<'js> FromJs<'js> for Three {
+    fn from_js(ctx: &Ctx<'js>, v: rquickjs::Value<'js>) -> Result<Self> {
+        let a = rquickjs::Array::from_js(ctx, v)?;
+        Ok(Self(a.get(0)?, a.get(1)?, a.get(2)?))
+    }
+}
+
+/// What browsers and Node have and QuickJS has not, and what the server does for the game
+fn lend(ctx: &Ctx<'_>, lines: &Lines, cabinet: &Rc<RefCell<Cabinet>>) -> Result<()> {
+    let native = Object::new(ctx.clone())?;
+    let l = lines.clone();
+    let mut last: Arc<str> = "".into();
+    native.set("say", Function::new(ctx.clone(), rquickjs::function::MutFn::new(move |id: u32, event: String, data: String| {
+        let message = if event.is_empty() { format!("data: {data}\n\n") } else { format!("event: {event}\ndata: {data}\n\n") };
+        // many hear the same: they share one copy
+        if *last != *message {
+            last = message.into();
+        }
+        let mut l = l.borrow_mut();
+        let Some(line) = l.get(&id) else { return };
+        // dropping the line ends the answer, and its end tells the game that this page has left
+        if line.waiting.fetch_add(last.len(), Ordering::Relaxed) > STUCK || line.to.send(last.clone()).is_err() {
+            l.remove(&id);
+        }
+    }))?)?;
+    let c = cabinet.clone();
+    native.set("keep", Function::new(ctx.clone(), move |ctx: Ctx<'_>, name: String, what: Option<String>| c.borrow().keep(name, what).map_err(|e| Exception::throw_message(&ctx, &e)))?)?;
+    native.set("random", Function::new(ctx.clone(), || (u64::from_le_bytes(chance()) >> 11) as f64 / (1u64 << 53) as f64)?)?;
+    native.set("log", Function::new(ctx.clone(), |t: String| println!("{t}"))?)?;
+    ctx.globals().set("native", native)?;
+    // only plain data is ever cloned
+    ctx.eval::<(), _>(
+        r#"
+        globalThis.console=Object.fromEntries(['log','info','warn','error'].map(k=>[k,(...a)=>native.log(a.map(x=>x?.stack?x+'\n'+x.stack:String(x)).join(' '))]))
+        Math.random=native.random
+        globalThis.structuredClone=o=>{
+         if(o===null||typeof o!='object')return o
+         if(Array.isArray(o)){const a=o.slice();for(let i=0;i<a.length;i++)if(a[i]!==null&&typeof a[i]=='object')a[i]=structuredClone(a[i]);return a}
+         const p=Object.getPrototypeOf(o);if(p!==Object.prototype&&p!==null)throw Error('Only plain data can be cloned here')
+         const c={};for(const k of Object.keys(o))c[k]=structuredClone(o[k]);return c
+        }
+        undefined"#,
+    )
 }
 
 #[cfg(test)]
@@ -310,5 +242,6 @@ mod tests {
         assert_eq!(beside("js/host/host.mjs", "../world/rules.mjs"), "js/world/rules.mjs");
         assert_eq!(beside("art/js/walk/crowd.mjs", "../../../js/world/rules.mjs"), "js/world/rules.mjs");
         assert_eq!(beside("world.mjs", "./js/host/host.mjs"), "js/host/host.mjs");
+        assert_eq!(beside("world.mjs", "../../../etc/passwd"), "etc/passwd"); // a name in the site, where there is no such file
     }
 }

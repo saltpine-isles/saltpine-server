@@ -2,7 +2,7 @@
 
 Google gives every billing account [one small machine for free](https://docs.cloud.google.com/free), and that is enough for Saltpine and a group of friends. You need a Google account with billing set up. You need no domain and nothing installed.
 
-> **How far to trust this.** We did it once, on 25 December 2026, with a domain of our own: the script made the machine, https came up by itself, and people played on it. That is all the experience there is. **Without a domain it should work, but we have not tried it on a real machine**: the settings are right as far as Caddy can tell, and the certificate for a bare address is new. We also have not lived through a month's bill, so the costs below are what Google's pages say and not what we paid. **The server has since been rewritten in Rust**, and that has not been built on such a machine yet: it needs about half a gigabyte of memory for its largest step, so it should fit. If something goes wrong for you, or goes right, please open an issue and say so.
+> **How far to trust this.** We did it once, on 25 December 2026, with a domain of our own: the script made the machine, https came up by itself, and people played on it. That is all the experience there is. **Without a domain it should work, but we have not tried it on a real machine**: the settings are right as far as Caddy can tell, and the certificate for a bare address is new. We also have not lived through a month's bill, so the costs below are what Google's pages say and not what we paid. **The server has since been rewritten in Rust**, and that has not been built on such a machine yet: it is small and should fit easily. If something goes wrong for you, or goes right, please open an issue and say so.
 
 1. Make a project at https://console.cloud.google.com and link it to your billing account.
 2. Open https://shell.cloud.google.com, a terminal in the browser, and choose the project: `gcloud config set project YOUR-PROJECT`
@@ -13,7 +13,7 @@ curl -O https://raw.githubusercontent.com/saltpine-isles/saltpine-server/main/go
 bash google-cloud.sh
 ```
 
-It asks you to choose a word, which your friends enter once, and prints an address. The machine then builds the server, which is slow on one so small: allow an hour the first time. After that the game is at `https://` and that address. Do not take a word that is easy to guess: whoever gets in can change or delete the world.
+It asks you to choose a word, which your friends enter once, and prints an address. The machine then builds the server, which is slow on one so small: allow half an hour the first time. After that the game is at `https://` and that address. Do not take a word that is easy to guess: whoever gets in can change or delete the world.
 
 **With a name of your own:** `bash google-cloud.sh islands.example.org`, then add the DNS record it prints (type A). https starts by itself once the name leads there.
 

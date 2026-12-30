@@ -1,56 +1,67 @@
-//! Who may come in, and what they get. The game itself answers what is asked under /api/ (game.rs).
-use crate::{Settings, game::{Line, Order, Question}, site::{Site, hex, is_pack, kind}};
-use axum::{
-    body::{Body, Bytes, to_bytes},
-    extract::{ConnectInfo, Request, State},
-    http::{HeaderMap, HeaderValue, Method, StatusCode, header as h},
-    response::{IntoResponse, Response},
+//! Who may come in, and what they get. Before the password there are four answers and nothing else: the page that asks for it,
+//! whether it was right, that somebody is not let in, and that the server is alive. None of them touches the game, a file or
+//! more than a few hundred bytes of what was sent.
+use crate::{
+    Settings, chance,
+    door::{Door, Said, is_secret},
+    game::{Line, Order, Question},
+    hex,
+    site::{Site, kind},
+    wire::{Body, End, Request, Response, Wire, field},
 };
-use futures_util::{StreamExt, stream};
-use sha2::{Digest, Sha256};
+use hmac_sha256::Hash;
 use std::{
-    net::{IpAddr, SocketAddr},
-    sync::{Arc, Mutex, atomic::{AtomicU32, AtomicUsize, Ordering}, mpsc::Sender},
-    time::Instant,
+    fs,
+    net::{IpAddr, TcpStream},
+    sync::{
+        Arc,
+        atomic::{AtomicU32, AtomicUsize, Ordering::Relaxed},
+        mpsc::{Sender, channel},
+    },
+    time::Duration,
 };
-use tokio::sync::{mpsc::unbounded_channel, oneshot};
 
 /// Characters in a world somebody brings along, twice over: as text in JSON it is longer
 const BIG: usize = 16_000_000;
 const PAGES: usize = 200;
+/// Connections of those who have not shown a pass: from the first number on they are hurried, from the second on turned away
+const CROWD: usize = 100;
+const FULL: usize = 400;
+const FRIENDS: usize = 800;
 const PLAIN: &str = "text/plain; charset=utf-8";
 const HTML: &str = "text/html; charset=utf-8";
-const YEAR: &str = "Max-Age=31536000";
+const POLICY: &str = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'self'";
+const SHUT: &str = "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'";
 
 pub struct Server {
     pub settings: Settings,
     pub site: Arc<Site>,
+    pub door: Door,
     pub game: Sender<Order>,
-    pub pass: String,
-    pub open: Arc<AtomicUsize>,
+    pub pages: AtomicUsize,
     pub next: AtomicU32,
-    /// guesses at the word, and when they were last counted down: guessing goes at one a second, for everybody together
-    pub tries: Mutex<(f64, Instant)>,
+    pub guests: AtomicUsize,
+    pub friends: AtomicUsize,
+}
+enum Out {
+    Say(Response),
+    /// an open page: whatever the game says to it, until either lets go
+    Listen(Request, String, String),
+}
+impl From<Response> for Out {
+    fn from(r: Response) -> Self {
+        Out::Say(r)
+    }
 }
 
-fn say(status: u16, kind: &'static str, text: impl Into<Body>) -> Response {
-    (StatusCode::from_u16(status).unwrap(), [(h::CONTENT_TYPE, kind)], text.into()).into_response()
+fn no(status: u16, why: &str) -> Response {
+    Response::new(status, PLAIN, Body::Text(why.to_owned()))
 }
-fn no(status: u16, why: &'static str) -> Response {
-    say(status, PLAIN, why)
-}
-pub fn hash(t: &str) -> String {
-    hex(&Sha256::digest(t))
-}
-/// Takes as long whether the first letter is wrong or the last
-fn same(a: &str, b: &str) -> bool {
-    Sha256::digest(a).iter().zip(Sha256::digest(b)).fold(0, |d, (x, y)| d | (x ^ y)) == 0
-}
-fn header<'a>(m: &'a HeaderMap, k: h::HeaderName) -> &'a str {
-    m.get(k).and_then(|v| v.to_str().ok()).unwrap_or("")
-}
-fn cookie<'a>(m: &'a HeaderMap, name: &str) -> Option<&'a str> {
-    m.get_all(h::COOKIE).iter().filter_map(|v| v.to_str().ok()).flat_map(|v| v.split(';')).find_map(|c| c.trim().strip_prefix(name)?.strip_prefix('='))
+fn trouble(e: End) -> Result<Response, End> {
+    match e {
+        End::Bad(s) => Ok(no(s, if s == 413 { "That is too much at once" } else { "That was not understood" })),
+        End::Gone => Err(End::Gone),
+    }
 }
 fn without_port(name: &str) -> &str {
     match name.rsplit_once(':') {
@@ -58,229 +69,250 @@ fn without_port(name: &str) -> &str {
         _ => name,
     }
 }
-
-pub async fn serve(State(s): State<Arc<Server>>, ConnectInfo(at): ConnectInfo<SocketAddr>, r: Request) -> Response {
-    let mut new = None;
-    let mut out = answer(&s, at.ip(), r, &mut new).await;
-    let m = out.headers_mut();
-    m.insert(h::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
-    m.insert(h::REFERRER_POLICY, HeaderValue::from_static("same-origin"));
-    m.insert(h::CONTENT_SECURITY_POLICY, HeaderValue::from_static("frame-ancestors 'self'"));
-    m.entry(h::CACHE_CONTROL).or_insert(HeaderValue::from_static("no-store"));
-    if let Some(secret) = new {
-        m.append(h::SET_COOKIE, s.bake("saltpine-me", &secret));
+/// Counts a connection among the guests or the friends for as long as it lasts
+struct Counted<'a>(&'a Server, bool);
+impl Counted<'_> {
+    fn on(s: &Server, friend: bool) -> &AtomicUsize {
+        if friend { &s.friends } else { &s.guests }
     }
-    out
+    fn set(&mut self, friend: bool) {
+        if friend != self.1 {
+            Self::on(self.0, self.1).fetch_sub(1, Relaxed);
+            self.1 = friend;
+            Self::on(self.0, friend).fetch_add(1, Relaxed);
+        }
+    }
+}
+impl Drop for Counted<'_> {
+    fn drop(&mut self) {
+        Self::on(self.0, self.1).fetch_sub(1, Relaxed);
+    }
+}
+
+/// Whether another connection fits
+pub fn room(s: &Server) -> bool {
+    s.guests.load(Relaxed) < FULL && s.friends.load(Relaxed) < FRIENDS
+}
+/// One connection, from its first byte to its last
+pub fn serve(s: &Server, stream: TcpStream) {
+    let Ok(at) = stream.peer_addr() else { return };
+    let Ok(mut wire) = Wire::new(stream) else { return };
+    s.guests.fetch_add(1, Relaxed);
+    let mut who = Counted(s, false);
+    loop {
+        let (friend, crowded) = (who.1, || s.guests.load(Relaxed) > CROWD);
+        let rest = || Duration::from_secs(if friend { 75 } else if crowded() { 1 } else { 15 });
+        let r = match wire.next(rest, Duration::from_secs(if !friend && crowded() { 2 } else { 10 })) {
+            Ok(r) => r,
+            Err(e) => {
+                if let Ok(a) = trouble(e) {
+                    let _ = wire.answer(s.dress(a), false, true);
+                }
+                return;
+            }
+        };
+        let short = r.method == "HEAD";
+        let known = s.door.lets_in(r.cookie(s.jar("saltpine")));
+        who.set(known);
+        let out = s.answer(&mut wire, r, at.ip(), known);
+        match out {
+            Ok(Out::Say(a)) => {
+                if wire.answer(s.dress(a), short, !known && crowded()).is_err() {
+                    return;
+                }
+            }
+            Ok(Out::Listen(r, from, me)) => {
+                let _ = s.listen(&mut wire, r, from, me);
+                return;
+            }
+            Err(e) => {
+                if let Ok(a) = trouble(e) {
+                    let _ = wire.answer(s.dress(a), false, true);
+                }
+                return;
+            }
+        }
+    }
 }
 
 impl Server {
-    fn bake(&self, name: &str, value: &str) -> HeaderValue {
-        let safe = if self.settings.proxy { "; Secure" } else { "" };
-        HeaderValue::from_str(&format!("{name}={value}; Path=/; HttpOnly; SameSite=Lax; {YEAR}{safe}")).unwrap()
+    /// Over https a cookie's name can say that no neighbour under the same domain may set it
+    fn jar(&self, name: &'static str) -> &'static str {
+        match (self.settings.proxy, name) {
+            (true, "saltpine") => "__Host-saltpine",
+            (true, _) => "__Host-saltpine-me",
+            (false, n) => n,
+        }
     }
-    fn door(&self, wrong: bool) -> Response {
-        let ask = if wrong { "That is not the word. Try again" } else { "This server asks for its word" };
-        say(401, HTML, format!(r#"<!doctype html><meta charset=utf-8><meta name=viewport content="width=device-width"><title>Saltpine Isles</title><style>body{{font:18px system-ui;background:#17414f;color:#f3ead2;display:grid;place-items:center;min-height:90vh}}form{{display:grid;gap:12px;max-width:20em}}input,button{{font:inherit;padding:8px}}</style><form method=post action="/enter"><b>Saltpine Isles</b><label for=w>{ask}</label><input id=w name=word type=password autofocus required><button>Enter</button></form>"#))
+    fn bake(&self, name: &'static str, value: &str) -> String {
+        format!("{}={value}; Path=/; HttpOnly; SameSite=Lax; Max-Age=31536000{}", self.jar(name), if self.settings.proxy { "; Secure" } else { "" })
     }
-    /// Counts guesses down, then says whether another is allowed
-    fn may_guess(&self) -> bool {
-        let mut t = self.tries.lock().unwrap();
-        t.0 = (t.0 - t.1.elapsed().as_secs_f64()).max(0.);
-        t.1 = Instant::now();
-        t.0 < 20.
+    /// What every answer wears
+    fn dress(&self, mut r: Response) -> Response {
+        let has = |r: &Response, k| r.headers.iter().any(|h| h.0 == k);
+        if !has(&r, "Content-Security-Policy") {
+            r = r.with("Content-Security-Policy", POLICY);
+        }
+        if !has(&r, "Cache-Control") {
+            r = r.with("Cache-Control", "no-store");
+        }
+        if self.settings.proxy {
+            r = r.with("Strict-Transport-Security", "max-age=31536000");
+        }
+        r.with("X-Content-Type-Options", "nosniff").with("Referrer-Policy", "same-origin").with("Cross-Origin-Opener-Policy", "same-origin").with("Cross-Origin-Resource-Policy", "same-origin")
     }
-}
+    fn door_page(&self, status: u16, ask: &str) -> Response {
+        Response::new(status, HTML, Body::Text(format!(r#"<!doctype html><meta charset=utf-8><meta name=viewport content="width=device-width"><title>Saltpine Isles</title><style>body{{font:18px system-ui;background:#17414f;color:#f3ead2;display:grid;place-items:center;min-height:90vh}}form{{display:grid;gap:12px;max-width:20em}}input,button{{font:inherit;padding:8px}}</style><form method=post action="/enter"><b>Saltpine Isles</b><label for=w>{ask}</label><input id=w name=word type=password autofocus required><button>Enter</button></form>"#)))
+            .with("Content-Security-Policy", SHUT)
+    }
+    /// Where somebody comes from: with a proxy in front, what it says, and it adds to the end of the list
+    fn from(&self, r: &Request, at: IpAddr) -> Option<IpAddr> {
+        let from = if self.settings.proxy { r.last_header("x-forwarded-for").and_then(|l| l.rsplit(',').map(str::trim).find(|x| !x.is_empty())) } else { None };
+        from.map_or(Some(at), |f| f.parse().ok()).map(|a: IpAddr| a.to_canonical())
+    }
 
-/// new: a secret for a browser that has none yet, or its own again, so that it does not run out
-async fn answer(s: &Arc<Server>, at: IpAddr, r: Request, new: &mut Option<String>) -> Response {
-    let set = &s.settings;
-    let (head, body) = r.into_parts();
-    let m = &head.headers;
-    let mut from = at.to_canonical().to_string();
-    if set.proxy {
-        let l = m.get_all("x-forwarded-for").iter().next_back().and_then(|v| v.to_str().ok()).unwrap_or("");
-        if let Some(last) = l.split(',').map(str::trim).rfind(|x| !x.is_empty()) {
-            from = last.to_owned();
+    fn answer(&self, wire: &mut Wire, r: Request, at: IpAddr, known: bool) -> Result<Out, End> {
+        let set = &self.settings;
+        let name = r.header("host").unwrap_or("").to_ascii_lowercase();
+        if !set.hosts.contains(without_port(&name)) {
+            return Ok(no(403, "This server does not go by that name. Whoever runs it can add it to HOSTS.").into());
         }
-    }
-    let name = header(m, h::HOST).to_ascii_lowercase();
-    if !set.hosts.contains(without_port(&name)) {
-        return no(403, "This server does not go by that name. Whoever runs it can add it to HOSTS.");
-    }
-    if !set.from.is_empty() {
-        let ip = from.parse::<IpAddr>().map(|ip| ip.to_canonical());
-        if !ip.is_ok_and(|ip| ip == IpAddr::from([127, 0, 0, 1]) || ip == IpAddr::from([0, 0, 0, 0, 0, 0, 0, 1]) || set.from.iter().any(|n| n.contains(&ip))) {
-            return no(403, "This server is not open to your network.");
+        let from = self.from(&r, at);
+        if !set.from.is_empty() && !from.is_some_and(|a| a.is_loopback() || set.from.iter().any(|n| n.holds(a))) {
+            return Ok(no(403, "This server is not open to your network.").into());
         }
-    }
-    let p = head.uri.path();
-    let post = head.method == Method::POST;
-    // no page of the game asks for a way up
-    if p.split('/').any(|x| matches!(x.to_ascii_lowercase().replace("%2e", ".").as_str(), "." | "..")) {
-        return no(404, "Missing");
-    }
-    if p == "/api/hello" {
-        return say(200, "application/json", serde_json::json!({"saltpine": s.site.build}).to_string());
-    }
-    // orders come from this server's own pages, never from another site a player has open
-    if post {
-        let o = url::Url::parse(header(m, h::ORIGIN)).ok().and_then(|u| Some(match u.port() {
-            Some(p) => format!("{}:{p}", u.host_str()?),
-            None => u.host_str()?.to_owned(),
-        }));
-        if o.as_deref() != Some(&name) {
-            return no(403, "Orders are taken from the game’s own page only");
-        }
-    }
-    if !set.word.is_empty() {
-        if p == "/enter" && post {
-            let Ok(b) = to_bytes(body, 1000).await else { return no(413, "That is too much at once") };
-            if !s.may_guess() {
-                return no(429, "Too many tries. Wait a little.");
-            }
-            let word = form_urlencoded::parse(&b).find(|(k, _)| k == "word").map(|(_, v)| v.into_owned()).unwrap_or_default();
-            if !same(&word, &set.word) {
-                s.tries.lock().unwrap().0 += 1.;
-                return s.door(true);
-            }
-            return (StatusCode::SEE_OTHER, [(h::LOCATION, HeaderValue::from_static("/")), (h::SET_COOKIE, s.bake("saltpine", &s.pass))]).into_response();
-        }
-        if !cookie(m, "saltpine").is_some_and(|c| same(c, &s.pass)) {
-            return if p.starts_with("/api/") { no(401, "This server asks for its word") } else { s.door(false) };
-        }
-    }
-    if let Some(what) = p.strip_prefix("/api/") {
-        // who is asking: a secret only this browser knows. The game gets a hash of it, and so do its files
-        let secret = cookie(m, "saltpine-me").filter(|c| c.len() == 64 && c.bytes().all(|b| b.is_ascii_hexdigit())).map(str::to_owned).unwrap_or_else(|| fresh(new));
-        let me = hash(&secret);
-        if what == "events" && head.method == Method::GET {
-            let walk = form_urlencoded::parse(head.uri.query().unwrap_or("").as_bytes()).find(|(k, _)| k == "walk").map(|(_, v)| v.into_owned()).unwrap_or_default();
-            return events(s, from, me, walk);
-        }
-        let method = match head.method {
-            Method::GET => "GET",
-            Method::POST => "POST",
-            _ => return no(404, "Missing"),
+        let post = match r.method.as_str() {
+            "GET" | "HEAD" => false,
+            "POST" => true,
+            _ => return Ok(no(404, "Missing").into()),
         };
-        let Ok(b) = to_bytes(body, if what == "world" { BIG } else { 65536 }).await else { return no(413, "That is too much at once") };
-        let (reply, hear) = oneshot::channel();
-        let q = Question { method, path: what.to_owned(), body: String::from_utf8_lossy(&b).into_owned(), me };
-        if s.game.send(Order::Ask(q, reply)).is_err() {
-            return no(503, "The game is closing");
+        if r.path == "/api/hello" {
+            return Ok(Response::new(200, "application/json", Body::Text("{\"saltpine\":true}".into())).into());
         }
-        let Ok(a) = hear.await else { return no(503, "The game is closing") };
-        let mut out = Response::new(Body::from(a.body));
-        *out.status_mut() = StatusCode::from_u16(a.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
-        let kind = if a.kind == "text/plain" { PLAIN } else { &a.kind };
-        if !kind.is_empty() && let Ok(v) = HeaderValue::from_str(kind) {
-            out.headers_mut().insert(h::CONTENT_TYPE, v);
+        // orders come from this server's own pages, never from another site a player has open
+        if post {
+            let o = r.header("origin").unwrap_or("");
+            if o.strip_prefix("https://").or(o.strip_prefix("http://")).is_none_or(|o| !o.eq_ignore_ascii_case(&name)) {
+                return Ok(no(403, "Orders are taken from the game’s own page only").into());
+            }
         }
-        return out;
-    }
-    if head.method != Method::GET && head.method != Method::HEAD {
-        return no(404, "Missing");
-    }
-    let empty = head.method == Method::HEAD;
-    if let Some((pack, file)) = p.strip_prefix("/packs/").and_then(|x| x.split_once('/')) {
-        return if s.site.packs.iter().any(|x| x == pack) && is_pack_file(file) { pack_file(s, m, pack, file, empty).await } else { no(404, "Missing") };
-    }
-    let pages = &s.site.pages;
-    let page = if p.ends_with('/') { pages.get(&format!("{p}index.html")) } else { pages.get(p) }.or_else(|| pages.get(&format!("{p}.html")));
-    let Some(page) = page else {
-        let art = format!("/art{p}.html");
-        if pages.contains_key(&art) && let Ok(to) = HeaderValue::from_str(&art) {
-            return (StatusCode::FOUND, [(h::LOCATION, to)]).into_response();
+        if r.path == "/enter" && post && !self.door.open() {
+            let said = self.door.hear(from, || field(&wire.body(500, Duration::from_secs(5)).ok()?, "word"));
+            return Ok(match said {
+                Some(Said::Right) => Response::new(303, PLAIN, Body::None).with("Location", "/").with("Set-Cookie", self.bake("saltpine", self.door.pass())),
+                Some(Said::Wrong) => self.door_page(401, "That is not the word. Try again"),
+                Some(Said::TooOften) => self.door_page(429, "Too many tries. Wait half a minute and try again"),
+                None => self.door_page(400, "This server asks for its word"),
+            }.into());
         }
-        return no(404, "Missing");
-    };
-    if page.kind == HTML {
-        match cookie(m, "saltpine-me").filter(|c| c.len() == 64 && c.bytes().all(|b| b.is_ascii_hexdigit())) {
-            Some(c) => *new = Some(c.to_owned()),
-            None => { fresh(new); }
+        if !known {
+            return Ok(if r.path.starts_with("/api/") { no(401, "This server asks for its word") } else { self.door_page(401, "This server asks for its word") }.into());
         }
+        // --- from here on it is somebody with the word --------------------------------------------------------------------
+        self.inside(wire, r, from, post)
     }
-    let mut out = Response::new(Body::empty());
-    let z = page.zipped.as_ref().filter(|_| header(m, h::ACCEPT_ENCODING).split(',').any(|e| e.split(';').next().unwrap().trim() == "gzip"));
-    let o = out.headers_mut();
-    o.insert(h::CACHE_CONTROL, HeaderValue::from_static("no-cache")); // asked about each time, sent only when changed
-    o.insert(h::ETAG, HeaderValue::from_str(&page.tag).unwrap());
-    o.insert(h::VARY, HeaderValue::from_static("Accept-Encoding"));
-    if header(m, h::IF_NONE_MATCH) == page.tag {
-        *out.status_mut() = StatusCode::NOT_MODIFIED;
-        return out;
-    }
-    if z.is_some() {
-        o.insert(h::CONTENT_ENCODING, HeaderValue::from_static("gzip"));
-    }
-    let data = z.unwrap_or(&page.plain).clone();
-    o.insert(h::CONTENT_TYPE, HeaderValue::from_static(page.kind));
-    o.insert(h::CONTENT_LENGTH, data.len().into());
-    if !empty {
-        *out.body_mut() = Body::from(data);
-    }
-    out
-}
-fn fresh(new: &mut Option<String>) -> String {
-    let mut b = [0; 32];
-    getrandom::fill(&mut b).expect("chance");
-    new.insert(hex(&b)).clone()
-}
 
-/// One open page: whatever the game says to it, until either lets go
-fn events(s: &Arc<Server>, from: String, me: String, walk: String) -> Response {
-    struct Leaving(Arc<Server>, u32);
-    impl Drop for Leaving {
-        fn drop(&mut self) {
-            self.0.open.fetch_sub(1, Ordering::Relaxed);
-            let _ = self.0.game.send(Order::Leave(self.1));
+    fn inside(&self, wire: &mut Wire, r: Request, from: Option<IpAddr>, post: bool) -> Result<Out, End> {
+        // no page of the game asks for a way up
+        if r.path.split('/').any(|x| matches!(x.to_ascii_lowercase().replace("%2e", ".").as_str(), "." | "..")) {
+            return Ok(no(404, "Missing").into());
         }
-    }
-    if s.open.fetch_add(1, Ordering::Relaxed) >= PAGES {
-        s.open.fetch_sub(1, Ordering::Relaxed);
-        return no(503, "This server is full");
-    }
-    let id = s.next.fetch_add(1, Ordering::Relaxed);
-    let (to, hear) = unbounded_channel::<String>();
-    let waiting = Arc::new(AtomicUsize::new(0));
-    let _ = s.game.send(Order::Enter { id, from, me, walk, line: Line { to, waiting: waiting.clone() } });
-    let words = stream::unfold((hear, Leaving(s.clone(), id)), move |(mut hear, leaving)| {
-        let waiting = waiting.clone();
-        async move {
-            let m = hear.recv().await?;
-            waiting.fetch_sub(m.len(), Ordering::Relaxed);
-            Some((Bytes::from(m), (hear, leaving)))
+        let mine = r.cookie(self.jar("saltpine-me")).filter(|c| is_secret(c)).map(str::to_owned);
+        if let Some(what) = r.path.strip_prefix("/api/") {
+            // who is asking: a secret only this browser knows. The game gets a hash of it, and so do its files
+            let (secret, new) = mine.map_or_else(|| (hex(&chance::<32>()), true), |m| (m, false));
+            let me = hex(&Hash::hash(secret.as_bytes()));
+            if what == "events" && !post {
+                return Ok(Out::Listen(r, from.map_or("?".into(), |f| f.to_string()), me));
+            }
+            let (most, time) = if what == "world" { (BIG, 120) } else { (65536, 20) };
+            let body = String::from_utf8_lossy(&wire.body(most, Duration::from_secs(time))?).into_owned();
+            let (reply, hear) = channel();
+            let q = Question { method: if post { "POST" } else { "GET" }, path: what.to_owned(), body, me };
+            let Some(a) = self.game.send(Order::Ask(q, reply)).ok().and_then(|()| hear.recv().ok()) else { return Ok(no(503, "The game is closing").into()) };
+            let mut out = Response { status: a.status, headers: vec![], body: Body::Text(a.body) };
+            if !a.kind.is_empty() {
+                out = out.with("Content-Type", if a.kind == "text/plain" { PLAIN } else { &a.kind });
+            }
+            return Ok(if new { out.with("Set-Cookie", self.bake("saltpine-me", &secret)) } else { out }.into());
         }
-    });
-    let mut out = say(200, "text/event-stream", Body::from_stream(words.map(Ok::<_, std::convert::Infallible>)));
-    out.headers_mut().insert("x-accel-buffering", HeaderValue::from_static("no"));
-    out
-}
+        if post {
+            return Ok(no(404, "Missing").into());
+        }
+        if let Some((pack, file)) = r.path.strip_prefix("/packs/").and_then(|x| x.split_once('/')) {
+            return Ok(if self.site.packs.iter().any(|x| x == pack) && is_pack_file(file) { self.pack_file(&r, pack, file) } else { no(404, "Missing") }.into());
+        }
+        let (pages, p) = (&self.site.pages, &r.path);
+        let page = if p.ends_with('/') { pages.get(&format!("{p}index.html")) } else { pages.get(p) }.or_else(|| pages.get(&format!("{p}.html")));
+        let Some(page) = page else {
+            let art = format!("/art{p}.html");
+            return Ok(if pages.contains_key(&art) { Response::new(302, PLAIN, Body::None).with("Location", art) } else { no(404, "Missing") }.into());
+        };
+        // asked about each time, sent only when changed
+        let mut out = Response::new(200, page.kind, Body::None).with("Cache-Control", "no-cache").with("ETag", &*page.tag).with("Vary", "Accept-Encoding");
+        if page.kind == HTML {
+            // a secret for a browser that has none yet, or its own again, so that it does not run out
+            out = out.with("Set-Cookie", self.bake("saltpine-me", &mine.unwrap_or_else(|| hex(&chance::<32>()))));
+        }
+        if r.header("if-none-match") == Some(&page.tag) {
+            out.status = 304;
+            return Ok(out.into());
+        }
+        let small = r.header("accept-encoding").unwrap_or("").split(',').any(|e| e.split(';').next().unwrap_or("").trim() == "gzip");
+        out.body = Body::Bytes(match &page.zipped {
+            Some(z) if small => {
+                out = out.with("Content-Encoding", "gzip");
+                z.clone()
+            }
+            _ => page.plain.clone(),
+        });
+        Ok(out.into())
+    }
 
+    fn listen(&self, wire: &mut Wire, r: Request, from: String, me: String) -> Result<(), End> {
+        struct Leaving<'a>(&'a Server, u32);
+        impl Drop for Leaving<'_> {
+            fn drop(&mut self) {
+                self.0.pages.fetch_sub(1, Relaxed);
+                let _ = self.0.game.send(Order::Leave(self.1));
+            }
+        }
+        let id = self.next.fetch_add(1, Relaxed);
+        if self.pages.fetch_add(1, Relaxed) >= PAGES {
+            self.pages.fetch_sub(1, Relaxed);
+            return wire.answer(self.dress(no(503, "This server is full")), false, true);
+        }
+        let (to, hear) = channel::<Arc<str>>();
+        let waiting = Arc::new(AtomicUsize::new(0));
+        let _ = self.game.send(Order::Enter { id, from, me, walk: r.asks("walk").unwrap_or_default(), line: Line { to, waiting: waiting.clone() } });
+        let _leaving = Leaving(self, id);
+        wire.begin(self.dress(Response::new(200, "text/event-stream", Body::None).with("X-Accel-Buffering", "no")))?;
+        while let Ok(m) = hear.recv() {
+            wire.send(m.as_bytes(), Duration::from_secs(30))?;
+            waiting.fetch_sub(m.len(), Relaxed);
+        }
+        Ok(())
+    }
+
+    fn pack_file(&self, r: &Request, pack: &str, file: &str) -> Response {
+        let path = self.settings.packs.join(pack).join(file);
+        let Some(about) = fs::metadata(&path).ok().filter(|m| m.is_file()) else { return no(404, "Missing") };
+        let when = about.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).unwrap_or_default().as_millis();
+        let tag = format!("\"{when}-{}\"", about.len());
+        let out = Response::new(304, kind(file).unwrap_or(PLAIN), Body::None).with("Cache-Control", "no-cache").with("ETag", &*tag);
+        if r.header("if-none-match") == Some(&tag) {
+            return out;
+        }
+        match fs::read(&path) {
+            Ok(d) => Response { status: 200, body: Body::Bytes(d.into()), ..out },
+            Err(_) => no(404, "Missing"),
+        }
+    }
+}
 /// folders and one file of small letters, digits and dashes
 fn is_pack_file(f: &str) -> bool {
     let word = |w: &str| !w.is_empty() && w.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
     f.rsplit_once('.').is_some_and(|(n, end)| matches!(end, "png" | "webp" | "json") && n.split('/').all(word))
-}
-async fn pack_file(s: &Server, m: &HeaderMap, pack: &str, file: &str, empty: bool) -> Response {
-    debug_assert!(is_pack(pack));
-    let path = s.settings.packs.join(pack).join(file);
-    let Ok(about) = tokio::fs::metadata(&path).await else { return no(404, "Missing") };
-    if !about.is_file() {
-        return no(404, "Missing");
-    }
-    let when = about.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).unwrap_or_default().as_millis();
-    let tag = format!("\"{when}-{}\"", about.len());
-    let mut out = if header(m, h::IF_NONE_MATCH) == tag {
-        StatusCode::NOT_MODIFIED.into_response()
-    } else if empty {
-        say(200, kind(file).unwrap(), Body::empty())
-    } else {
-        let Ok(d) = tokio::fs::read(&path).await else { return no(404, "Missing") };
-        say(200, kind(file).unwrap(), d)
-    };
-    out.headers_mut().insert(h::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
-    out.headers_mut().insert(h::ETAG, HeaderValue::from_str(&tag).unwrap());
-    out
 }
 
 #[cfg(test)]
@@ -295,6 +327,5 @@ mod tests {
         for bad in ["../a.json", "a/../b.png", ".json", "a//b.png", "A.png", "a.txt", "%2e%2e/a.json"] {
             assert!(!is_pack_file(bad), "{bad}");
         }
-        assert!(same("a", "a") && !same("a", "b") && !same("", "a"));
     }
 }

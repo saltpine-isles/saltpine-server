@@ -9,9 +9,15 @@ use std::{
     path::{Path, PathBuf},
     sync::{Arc, Condvar, Mutex},
     thread::JoinHandle,
-    time::{Duration, UNIX_EPOCH},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
+/// One file: its name without .json, what is in it, and when it was written, in milliseconds
+pub struct Entry {
+    pub name: String,
+    pub text: String,
+    pub when: f64,
+}
 type Late = BTreeMap<String, Option<String>>;
 #[derive(Default)]
 struct Tray {
@@ -44,16 +50,17 @@ fn put(root: &Path, name: &str, what: Option<&str>) -> std::io::Result<()> {
 impl Cabinet {
     pub fn open(root: &Path) -> std::io::Result<Self> {
         fs::create_dir_all(root)?;
+        recover(root);
         let tray = Arc::new((Mutex::new(Tray::default()), Condvar::new()));
         let (t, r) = (tray.clone(), root.to_owned());
         let clerk = std::thread::spawn(move || clerk(&r, &t));
         Ok(Self { root: root.to_owned(), tray, clerk: Some(clerk) })
     }
-    /// Everything there is, as JSON: [[name, text, when], …]
-    pub fn entries(&self) -> String {
+    /// Everything there is
+    pub fn entries(&self) -> Vec<Entry> {
         let mut out = vec![];
         read(&self.root, "", &mut out);
-        serde_json::to_string(&out).expect("plain texts")
+        out
     }
     pub fn keep(&self, name: String, what: Option<String>) -> Result<(), String> {
         if !is_name(&name) {
@@ -62,6 +69,12 @@ impl Cabinet {
         self.tray.0.lock().unwrap().late.insert(name, what);
         self.tray.1.notify_one();
         Ok(())
+    }
+    /// The game broke. Notes when, for `recover`
+    pub fn tripped(&mut self) {
+        let mut l = trips(&self.root);
+        l.push(now());
+        let _ = fs::write(self.root.join(TRIPS), l.iter().map(|t| format!("{t}\n")).collect::<String>());
     }
     /// Waits until all is written that can be
     pub fn finish(&mut self) {
@@ -72,7 +85,41 @@ impl Cabinet {
         }
     }
 }
-fn read(root: &Path, dir: &str, out: &mut Vec<(String, String, f64)>) {
+const TRIPS: &str = "tripped";
+const SOON: u64 = 10 * 60;
+fn now() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs()
+}
+fn trips(root: &Path) -> Vec<u64> {
+    let t = fs::read_to_string(root.join(TRIPS)).unwrap_or_default();
+    t.lines().filter_map(|l| l.parse().ok()).filter(|t| now().saturating_sub(*t) < SOON).collect()
+}
+/// A world the game breaks on would break it again at every start, and nobody could get in to load another. After the third
+/// time within ten minutes it is set aside among the autosaves, and the newest of those takes its place; if that one breaks
+/// it too, the next. When there is none left the game begins a new world, as on the first day.
+fn recover(root: &Path) {
+    if trips(root).len() < 3 {
+        return;
+    }
+    let _ = fs::remove_file(root.join(TRIPS));
+    let mut l = vec![];
+    read(root, "autosave/", &mut l);
+    let hour = (now().saturating_sub(3600) * 1000) as f64;
+    let aside = l.iter().filter(|e| e.name.starts_with("autosave/set-aside-") && e.when > hour).count();
+    l.retain(|e| !e.name.starts_with("autosave/set-aside-"));
+    l.sort_by(|a, b| b.when.total_cmp(&a.when));
+    let _ = fs::create_dir_all(root.join("autosave"));
+    let to = format!("autosave/set-aside-{}", now());
+    if let Ok(t) = fs::read_to_string(root.join("world.json")) {
+        let _ = put(root, &to, Some(&t));
+    }
+    let next = l.get(aside);
+    println!("The game broke three times on the world being played. It is kept as {to}; {}", next.map_or("a new one begins".into(), |e| format!("{} is played instead", e.name)));
+    if let Err(e) = put(root, "world", next.map(|e| e.text.as_str())) {
+        println!("Could not change worlds: {e}");
+    }
+}
+fn read(root: &Path, dir: &str, out: &mut Vec<Entry>) {
     let Ok(l) = fs::read_dir(root.join(dir)) else { return };
     for e in l.flatten() {
         let Ok(file) = e.file_name().into_string() else { continue };
@@ -82,7 +129,7 @@ fn read(root: &Path, dir: &str, out: &mut Vec<(String, String, f64)>) {
         } else if let Some(n) = name.strip_suffix(".json").filter(|n| is_name(n)) {
             let when = e.metadata().and_then(|m| m.modified()).ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).unwrap_or_default();
             match fs::read_to_string(e.path()) {
-                Ok(text) => out.push((n.to_owned(), text, when.as_secs_f64() * 1e3)),
+                Ok(text) => out.push(Entry { name: n.to_owned(), text, when: when.as_secs_f64() * 1e3 }),
                 Err(x) => println!("Could not read {name}: {x}"),
             }
         }
@@ -141,8 +188,40 @@ mod tests {
         c.finish();
         let mut out = vec![];
         read(&root, "", &mut out);
-        out.sort_by(|a, b| a.0.cmp(&b.0));
-        assert_eq!(out.iter().map(|e| (e.0.as_str(), e.1.as_str())).collect::<Vec<_>>(), [("saves/one", "49"), ("two", "{}")]);
+        out.sort_by(|a, b| a.name.cmp(&b.name));
+        assert_eq!(out.iter().map(|e| (e.name.as_str(), e.text.as_str())).collect::<Vec<_>>(), [("saves/one", "49"), ("two", "{}")]);
+        fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn a_world_that_breaks_the_game_is_set_aside() {
+        let root = std::env::temp_dir().join(format!("saltpine-trips-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let world = |r: &Path| fs::read_to_string(r.join("world.json")).ok();
+        let trip = |n| {
+            for _ in 0..n {
+                let mut c = Cabinet::open(&root).unwrap();
+                c.finish();
+                c.tripped();
+            }
+            Cabinet::open(&root).unwrap().finish();
+        };
+        put(&root, "autosave/old", Some("old")).unwrap();
+        std::thread::sleep(Duration::from_millis(20));
+        put(&root, "autosave/new", Some("new")).unwrap();
+        put(&root, "world", Some("bad")).unwrap();
+        trip(2);
+        assert_eq!(world(&root).unwrap(), "bad", "twice may be chance");
+        trip(1);
+        assert_eq!(world(&root).unwrap(), "new");
+        std::thread::sleep(Duration::from_millis(1100));
+        trip(3);
+        assert_eq!(world(&root).unwrap(), "old");
+        std::thread::sleep(Duration::from_millis(1100));
+        trip(3);
+        assert_eq!(world(&root), None, "none left");
+        let mut l = vec![];
+        read(&root, "autosave/", &mut l);
+        assert_eq!(l.len(), 5, "nothing is lost");
         fs::remove_dir_all(root).unwrap();
     }
 }
