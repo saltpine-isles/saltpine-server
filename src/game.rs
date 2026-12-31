@@ -30,6 +30,7 @@ pub struct Question {
     pub path: String,
     pub body: String,
     pub me: String,
+    pub role: &'static str,
 }
 /// The line to one open page. `waiting` counts the bytes it has not taken yet.
 pub struct Line {
@@ -38,7 +39,7 @@ pub struct Line {
 }
 pub enum Order {
     Ask(Question, Sender<Answer>),
-    Enter { id: u32, from: String, me: String, walk: String, line: Line },
+    Enter { id: u32, from: String, me: String, role: &'static str, walk: String, line: Line },
     Leave(u32),
 }
 pub struct Options {
@@ -46,6 +47,8 @@ pub struct Options {
     pub most: u32,
     pub fog: bool,
     pub take: bool,
+    /// is there an admins' word?
+    pub admins: bool,
 }
 
 /// A page this far behind is let go; it comes back by itself
@@ -78,6 +81,7 @@ pub fn run(site: Arc<Site>, cabinet: Cabinet, options: Options, orders: Receiver
             o.set("most", options.most)?;
             o.set("fog", options.fog)?;
             o.set("take", options.take)?;
+            o.set("admins", options.admins)?;
             o.set("code", site.build.as_str())?;
             let entries: Vec<_> = cabinet.borrow().entries().into_iter().map(|e| (e.name, e.text, e.when)).map(Entry).collect();
             game(&ctx, "open")?.call::<_, ()>((entries, o))
@@ -106,12 +110,12 @@ pub fn run(site: Arc<Site>, cabinet: Cabinet, options: Options, orders: Receiver
             let next = clocks.iter().map(|c| c.2).min().unwrap();
             match orders.recv_timeout(next.saturating_duration_since(Instant::now())) {
                 Ok(Order::Ask(q, reply)) => {
-                    let Three(status, kind, body) = clock.time(&ctx, &cabinet, "ask", (q.method, q.path, q.body, q.me));
+                    let Three(status, kind, body) = clock.time(&ctx, &cabinet, "ask", (q.method, q.path, q.body, q.me, q.role));
                     let _ = reply.send(Answer { status, kind, body });
                 }
-                Ok(Order::Enter { id, from, me, walk, line }) => {
+                Ok(Order::Enter { id, from, me, role, walk, line }) => {
                     lines.borrow_mut().insert(id, line);
-                    clock.time::<_, ()>(&ctx, &cabinet, "enter", (id, from, me, walk));
+                    clock.time::<_, ()>(&ctx, &cabinet, "enter", (id, from, me, role, walk));
                 }
                 Ok(Order::Leave(id)) => {
                     lines.borrow_mut().remove(&id);

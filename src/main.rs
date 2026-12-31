@@ -115,7 +115,11 @@ fn run(port: u16) -> Result<(), String> {
     if offer.is_empty() {
         offer = ["above", "walk", "workshop", "wardrobe"].map(String::from).into();
     }
-    let word = setting("WORD").unwrap_or_default();
+    let (word, mut admin) = (setting("WORD").unwrap_or_default(), setting("ADMIN").unwrap_or_default());
+    if !word.is_empty() && word == admin {
+        println!("CAREFUL: ADMIN is the same as WORD, which would make every player an admin. It is left out");
+        admin.clear();
+    }
     let settings = Settings {
         hosts: ["localhost", "127.0.0.1", "[::1]"].map(String::from).into_iter().chain(list("HOSTS").iter().map(|h| h.to_lowercase())).collect(),
         from: list("FROM").iter().map(|n| Net::read(n)).collect::<Result<_, _>>()?,
@@ -126,7 +130,7 @@ fn run(port: u16) -> Result<(), String> {
     let data = place("DATA", "data");
     let cabinet = store::Cabinet::open(&data).map_err(|e| format!("Cannot keep a world in {}: {e}", data.display()))?;
     let fog = on("FOG");
-    let options = game::Options { bring: on("BRING"), most: setting("SEA").and_then(|v| v.parse().ok()).unwrap_or(4), fog, take: setting("TAKE").map_or(!fog, |v| v == "1") };
+    let options = game::Options { bring: on("BRING"), most: setting("SEA").and_then(|v| v.parse().ok()).unwrap_or(4), fog, take: setting("TAKE").map_or(!fog, |v| v == "1"), admins: !admin.is_empty() };
 
     listen_for_stop();
     let (game, orders) = channel();
@@ -138,11 +142,12 @@ fn run(port: u16) -> Result<(), String> {
     // a machine without IPv6 has the second
     let tcp = TcpListener::bind(("::", port)).or_else(|_| TcpListener::bind(("0.0.0.0", port))).map_err(|e| format!("Port {port}: {e}"))?;
     println!(
-        "Saltpine {} on http://localhost:{port} · answers to {}{}{}{}{}{}",
+        "Saltpine {} on http://localhost:{port} · answers to {}{}{}{}{}{}{}",
         site.build,
         settings.hosts.iter().cloned().collect::<Vec<_>>().join(", "),
         if settings.from.is_empty() { String::new() } else { format!(" · from {}", list("FROM").join(",")) },
         if word.is_empty() { "" } else { " · asks for its word" },
+        if !admin.is_empty() { " · has admins" } else if word.is_empty() { "" } else { " · worlds are locked: set ADMIN, another word, for whoever looks after them" },
         if fog { " · with fog" } else { "" },
         if site.art { "" } else { " · the base game alone" },
         if site.packs.is_empty() { String::new() } else { format!(" · art: {}", site.packs.join(", ")) },
@@ -150,8 +155,11 @@ fn run(port: u16) -> Result<(), String> {
     if settings.proxy && word.chars().count() < 8 {
         println!("{}", if word.is_empty() { "CAREFUL: behind a proxy, and no WORD: whoever finds this server can play and delete the world" } else { "CAREFUL: WORD is short enough to be guessed. Take 12 letters or more" });
     }
+    if settings.proxy && !admin.is_empty() && admin.chars().count() < 12 {
+        println!("CAREFUL: ADMIN is short enough to be guessed. Take 12 letters or more");
+    }
     let server = Arc::new(http::Server {
-        door: door::Door::new(word, &data.join("door.key")),
+        door: door::Door::new(word, admin, &data),
         settings,
         site,
         game,

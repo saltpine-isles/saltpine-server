@@ -3,7 +3,7 @@
 //! more than a few hundred bytes of what was sent.
 use crate::{
     Settings, chance,
-    door::{Door, Said, is_secret},
+    door::{Door, Role, Said, is_secret},
     game::{Line, Order, Question},
     hex,
     site::{Site, kind},
@@ -46,7 +46,7 @@ pub struct Server {
 enum Out {
     Say(Response),
     /// an open page: whatever the game says to it, until either lets go
-    Listen(Request, String, String),
+    Listen(Request, String, String, Role),
 }
 impl From<Response> for Out {
     fn from(r: Response) -> Self {
@@ -112,17 +112,18 @@ pub fn serve(s: &Server, stream: TcpStream) {
             }
         };
         let short = r.method == "HEAD";
-        let known = s.door.lets_in(r.cookie(s.jar("saltpine")));
+        let role = s.door.role(r.cookie(s.jar("saltpine")), r.cookie(s.jar("saltpine-admin")));
+        let known = role.is_some();
         who.set(known);
-        let out = s.answer(&mut wire, r, at.ip(), known);
+        let out = s.answer(&mut wire, r, at.ip(), role);
         match out {
             Ok(Out::Say(a)) => {
                 if wire.answer(s.dress(a), short, !known && crowded()).is_err() {
                     return;
                 }
             }
-            Ok(Out::Listen(r, from, me)) => {
-                let _ = s.listen(&mut wire, r, from, me);
+            Ok(Out::Listen(r, from, me, role)) => {
+                let _ = s.listen(&mut wire, r, from, me, role);
                 return;
             }
             Err(e) => {
@@ -140,12 +141,14 @@ impl Server {
     fn jar(&self, name: &'static str) -> &'static str {
         match (self.settings.proxy, name) {
             (true, "saltpine") => "__Host-saltpine",
+            (true, "saltpine-admin") => "__Host-saltpine-admin",
             (true, _) => "__Host-saltpine-me",
             (false, n) => n,
         }
     }
+    /// An admin is one for half a day, since others may use the same browser; all else lasts a year
     fn bake(&self, name: &'static str, value: &str) -> String {
-        format!("{}={value}; Path=/; HttpOnly; SameSite=Lax; Max-Age=31536000{}", self.jar(name), if self.settings.proxy { "; Secure" } else { "" })
+        format!("{}={value}; Path=/; HttpOnly; SameSite={}{}", self.jar(name), if name == "saltpine-admin" { "Strict; Max-Age=43200" } else { "Lax; Max-Age=31536000" }, if self.settings.proxy { "; Secure" } else { "" })
     }
     /// What every answer wears
     fn dress(&self, mut r: Response) -> Response {
@@ -171,7 +174,7 @@ impl Server {
         from.map_or(Some(at), |f| f.parse().ok()).map(|a: IpAddr| a.to_canonical())
     }
 
-    fn answer(&self, wire: &mut Wire, r: Request, at: IpAddr, known: bool) -> Result<Out, End> {
+    fn answer(&self, wire: &mut Wire, r: Request, at: IpAddr, role: Option<Role>) -> Result<Out, End> {
         let set = &self.settings;
         let name = r.header("host").unwrap_or("").to_ascii_lowercase();
         if !set.hosts.contains(without_port(&name)) {
@@ -197,22 +200,29 @@ impl Server {
             }
         }
         if r.path == "/enter" && post && !self.door.open() {
-            let said = self.door.hear(from, || field(&wire.body(500, Duration::from_secs(5)).ok()?, "word"));
+            // the game's own page asks for the admins' word and says so (link.mjs); at the door either will do
+            let said = self.door.hear(from, r.asks("as").as_deref() == Some("admin"), || field(&wire.body(500, Duration::from_secs(5)).ok()?, "word"));
             return Ok(match said {
-                Some(Said::Right) => Response::new(303, PLAIN, Body::None).with("Location", "/").with("Set-Cookie", self.bake("saltpine", self.door.pass())),
+                Some(Said::Right(role)) => {
+                    let mut out = Response::new(303, PLAIN, Body::None).with("Location", "/").with("Set-Cookie", self.bake("saltpine", self.door.pass(Role::Player)));
+                    if role == Role::Admin {
+                        out = out.with("Set-Cookie", self.bake("saltpine-admin", self.door.pass(Role::Admin)));
+                    }
+                    out
+                }
                 Some(Said::Wrong) => self.door_page(401, "That is not the word. Try again"),
                 Some(Said::TooOften) => self.door_page(429, "Too many tries. Wait half a minute and try again"),
                 None => self.door_page(400, "This server asks for its word"),
             }.into());
         }
-        if !known {
+        let Some(role) = role else {
             return Ok(if r.path.starts_with("/api/") { no(401, "This server asks for its word") } else { self.door_page(401, "This server asks for its word") }.into());
-        }
+        };
         // --- from here on it is somebody with the word --------------------------------------------------------------------
-        self.inside(wire, r, from, post)
+        self.inside(wire, r, from, post, role)
     }
 
-    fn inside(&self, wire: &mut Wire, r: Request, from: Option<IpAddr>, post: bool) -> Result<Out, End> {
+    fn inside(&self, wire: &mut Wire, r: Request, from: Option<IpAddr>, post: bool, role: Role) -> Result<Out, End> {
         // no page of the game asks for a way up
         if r.path.split('/').any(|x| matches!(x.to_ascii_lowercase().replace("%2e", ".").as_str(), "." | "..")) {
             return Ok(no(404, "Missing").into());
@@ -223,12 +233,12 @@ impl Server {
             let (secret, new) = mine.map_or_else(|| (hex(&chance::<32>()), true), |m| (m, false));
             let me = hex(&Hash::hash(secret.as_bytes()));
             if what == "events" && !post {
-                return Ok(Out::Listen(r, from.map_or("?".into(), |f| f.to_string()), me));
+                return Ok(Out::Listen(r, from.map_or("?".into(), |f| f.to_string()), me, role));
             }
-            let (most, time) = if what == "world" { (BIG, 120) } else { (65536, 20) };
+            let (most, time) = if what == "world" && role != Role::Player { (BIG, 120) } else { (65536, 20) };
             let body = String::from_utf8_lossy(&wire.body(most, Duration::from_secs(time))?).into_owned();
             let (reply, hear) = channel();
-            let q = Question { method: if post { "POST" } else { "GET" }, path: what.to_owned(), body, me };
+            let q = Question { method: if post { "POST" } else { "GET" }, path: what.to_owned(), body, me, role: role.name() };
             let Some(a) = self.game.send(Order::Ask(q, reply)).ok().and_then(|()| hear.recv().ok()) else { return Ok(no(503, "The game is closing").into()) };
             let mut out = Response { status: a.status, headers: vec![], body: Body::Text(a.body) };
             if !a.kind.is_empty() {
@@ -269,7 +279,7 @@ impl Server {
         Ok(out.into())
     }
 
-    fn listen(&self, wire: &mut Wire, r: Request, from: String, me: String) -> Result<(), End> {
+    fn listen(&self, wire: &mut Wire, r: Request, from: String, me: String, role: Role) -> Result<(), End> {
         struct Leaving<'a>(&'a Server, u32);
         impl Drop for Leaving<'_> {
             fn drop(&mut self) {
@@ -284,7 +294,7 @@ impl Server {
         }
         let (to, hear) = channel::<Arc<str>>();
         let waiting = Arc::new(AtomicUsize::new(0));
-        let _ = self.game.send(Order::Enter { id, from, me, walk: r.asks("walk").unwrap_or_default(), line: Line { to, waiting: waiting.clone() } });
+        let _ = self.game.send(Order::Enter { id, from, me, role: role.name(), walk: r.asks("walk").unwrap_or_default(), line: Line { to, waiting: waiting.clone() } });
         let _leaving = Leaving(self, id);
         wire.begin(self.dress(Response::new(200, "text/event-stream", Body::None).with("X-Accel-Buffering", "no")))?;
         while let Ok(m) = hear.recv() {

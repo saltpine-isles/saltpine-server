@@ -18,9 +18,9 @@ To update: `git pull --recurse-submodules`, then `docker compose up -d --build` 
 
 Every company has a chart of its own. You see the islands, towns and ships where your own ships have been, and nothing of what others have found. A place once charted stays in sight for good. The Great Beacon is the exception: wherever it is laid, everyone sees it.
 
-A company belongs to the browser that founded it. **Company → Play it elsewhere** shows its code, which lets another browser play it too, and lets you back in if yours forgets. Write it down. A new code sends every other browser out.
+A company belongs to the browser that founded it. That browser always comes back to it. Under **Company → Passcode** you choose two of 24 pictures; whoever picks the same two in the same order can play the company in another browser, and so can you if yours forgets. Changing them sends every other browser out. After three wrong tries a company listens to nobody for a while, longer each time, up to ten minutes. As long as no pictures are chosen, only an admin can let another browser in.
 
-A world from before all this keeps going: each company starts with a copy of the chart they shared, and belongs to whoever takes it first. A world holds 40 players' companies at most. Whole worlds cannot be downloaded while there is fog, because a file shows everything; they are in `/data` for whoever runs the server.
+A world from before all this keeps going: each company starts with a copy of the chart they shared, and belongs to whoever takes it first. A world holds 40 players' companies at most. Players cannot download whole worlds, because a file shows everything; admins can.
 
 ## Letting others in
 
@@ -38,22 +38,23 @@ and run `docker compose up -d` again. Players open `http://gamebox.local:8742`, 
 | `HOSTS` | Names and addresses it answers to, besides localhost. Anything else is turned away, which also keeps other websites from reaching it through a player's browser |
 | `FROM` | Only these networks may come in, for example `10.0.0.0/24`. Empty: whoever can reach it |
 | `WORD` | A word everybody has to enter once: twelve letters or more on the internet, and one you use nowhere else. Without one there is no login at all |
+| `ADMIN` | A second word, for whoever looks after the worlds: starting, loading, saving, renaming, deleting and downloading them. It is entered under **World**, or at the door instead of `WORD`, and holds for half a day in that browser. An admin can also open any company. With `WORD` and no `ADMIN`, nobody can touch the worlds; with neither, everybody can |
 | `PROXY=1` | It stands behind a proxy of yours: take visitors' addresses from the last entry of `X-Forwarded-For` |
 | `OFFER` | What there is besides the board: `above,walk,workshop,wardrobe`. Also `games` |
 | `ART=0` | The base game alone, without the art part and its license |
 | `FOG=0` | One chart for everybody, as it was before. Turning fog off forgets the separate charts |
-| `TAKE=1` | Worlds may be downloaded as files even though there is fog |
+| `TAKE=1` | Where there is no login: worlds may be downloaded as files even though there is fog |
 | `BRING=0` | Nobody may bring worlds from files |
 | `SEA` | How far a world may grow, in stretches of sea across: `1`, `2` or `4` (if you say nothing), which has about 300 islands with all of it opened. New worlds go no further; `8` only lets in the files of worlds begun when 8 × 8 could still be chosen |
 | `OPEN_PORT` | Another port than 8742 |
 
-**On the internet**, put it behind a proxy that does https, such as Caddy, and set `WORD`, `PROXY=1` and `HOSTS`. Give it a name of its own that nothing else uses, and let nobody reach its port but the proxy. Everybody who gets in can load, start and delete worlds and change any design, so share the word with friends only. Fog does not change that, and nothing stops somebody from founding a second company to see another corner of the sea.
+**On the internet**, put it behind a proxy that does https, such as Caddy, and set `WORD`, `ADMIN`, `PROXY=1` and `HOSTS`. Give it a name of its own that nothing else uses, and let nobody reach its port but the proxy. Everybody who gets in can found companies and change any design, so share the word with friends only, and `ADMIN` with hardly anybody. Nothing stops somebody from founding a second company to see another corner of the sea.
 
 **No computer that can stay on?** [GOOGLE-CLOUD.md](GOOGLE-CLOUD.md) sets up a server of your own on Google's free machine, https included. We have done it once, with a domain; the page says what has not been tried yet.
 
 ## What it keeps
 
-Everything is JSON files in `/data` (the volume `world`): `world.json` is the world being played, `saves/` and `autosave/` the others, `designs/` and `people/` what was made in the workshop and the wardrobe, `keys.json` whose company is whose. `door.key` is the pass of those who have entered the word: throw it away and start again, and everybody enters it anew; changing the word does the same. To back it up, copy the folder. The clock stands still while nobody is watching.
+Everything is JSON files in `/data` (the volume `world`): `world.json` is the world being played, `saves/` and `autosave/` the others, `designs/` and `people/` what was made in the workshop and the wardrobe, `keys.json` whose company is whose. `door.key` and `admin.key` are the passes of those who have entered a word: throw one away and start again, and they enter it anew; changing the word does the same. To back it up, copy the folder. The clock stands still while nobody is watching.
 
 Folders with extra art go into `packs/`: see [ART-PACKS.md](https://github.com/saltpine-isles/saltpine-art/blob/main/docs/ART-PACKS.md).
 

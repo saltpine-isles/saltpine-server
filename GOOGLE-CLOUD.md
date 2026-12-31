@@ -13,11 +13,13 @@ curl -O https://raw.githubusercontent.com/saltpine-isles/saltpine-server/main/go
 bash google-cloud.sh
 ```
 
-It asks you to choose a word, which your friends enter once, and prints an address. The machine then builds the server, which is slow on one so small: allow half an hour the first time. After that the game is at `https://` and that address. Do not take a word that is easy to guess: whoever gets in can change or delete the world.
+It asks you to choose two words: one your friends enter once, and one for admins, who look after the worlds. Then it prints an address. The machine then builds the server, which is slow on one so small: allow half an hour the first time. After that the game is at `https://` and that address. Do not take words that are easy to guess: whoever has the admins' can change or delete every world.
 
 **With a name of your own:** `bash google-cloud.sh islands.example.org`, then add the DNS record it prints (type A). https starts by itself once the name leads there.
 
-**When there is a new version** your server does not change by itself. It fetches the newest one whenever the machine starts, so you choose the moment: `reset`, below. The world is kept, and the game is away while the new version is built.
+**When there is a new version** your server does not change by itself. It fetches the newest one whenever the machine starts, so you choose the moment: `reset`, below. The world is kept, and people can go on playing the old version while the new one is built.
+
+**A machine from before there were admins** needs the script once more: fetch it again and run it the same way as the first time, with the name if you gave one. It asks for the admins' word, tells the machine how the new version starts, and changes nothing else. Then `reset`. Until then worlds can be played but not started, loaded or saved.
 
 ## What it costs
 
@@ -29,7 +31,7 @@ The machine and its disk are free as long as it is your only one of the kind, an
 Z="--zone us-east1-b"
 gcloud compute instances get-serial-port-output saltpine $Z | grep startup | tail -30     # how the start is going
 gcloud compute instances reset saltpine $Z                                                # the newest version; the world stays
-gcloud compute instances add-metadata saltpine $Z --metadata word=NEW-WORD                # another word, then reset
+gcloud compute instances add-metadata saltpine $Z --metadata word=NEW-WORD                # another word, then reset; admin=NEW-WORD for the admins'
 ```
 
 To take it all away, **with the world in it**:

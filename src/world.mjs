@@ -16,7 +16,7 @@ globalThis.game={
  // an autosave every hour, when something happened
  hour(){if(host.s.tick!==host.autoTick){host.autosave();host.autoTick=host.s.tick}},
  save(){host.save()},
- ask(method,path,body,me){const r=host.ask({method,path,body,me});return [r.status,r.type??'',r.body??'']},
- enter(id,from,me,walk){const w=isWalker(walk)?walk:null,c={from,me,walker:w,say:(event,text)=>native.say(id,event??'',text)};clients.set(id,c);host.enter(c,w)},
+ ask(method,path,body,me,role){const r=host.ask({method,path,body,me,role});return [r.status,r.type??'',r.body??'']},
+ enter(id,from,me,role,walk){const w=isWalker(walk)?walk:null,c={from,me,role,walker:w,say:(event,text)=>native.say(id,event??'',text)};clients.set(id,c);host.enter(c,w)},
  leave(id){const c=clients.get(id);if(c){clients.delete(id);host.leave(c,c.walker)}}
 }
