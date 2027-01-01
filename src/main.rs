@@ -10,7 +10,7 @@ mod store;
 mod wire;
 
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     env,
     fs::File,
     io::{Read, Write},
@@ -28,6 +28,8 @@ use std::{
 
 pub struct Settings {
     pub hosts: BTreeSet<String>,
+    /// names of other programs behind the same proxy, and their titles: for them this server only minds the door
+    pub beside: BTreeMap<String, String>,
     pub from: Vec<Net>,
     pub proxy: bool,
     pub packs: PathBuf,
@@ -122,10 +124,14 @@ fn run(port: u16) -> Result<(), String> {
     }
     let settings = Settings {
         hosts: ["localhost", "127.0.0.1", "[::1]"].map(String::from).into_iter().chain(list("HOSTS").iter().map(|h| h.to_lowercase())).collect(),
+        beside: list("BESIDE").iter().map(|b| b.split_once('=').unwrap_or((b, b))).map(|(n, t)| (n.trim().to_lowercase(), t.trim().to_owned())).collect(),
         from: list("FROM").iter().map(|n| Net::read(n)).collect::<Result<_, _>>()?,
         proxy: setting("PROXY").as_deref() == Some("1"),
         packs: place("PACKS", "packs"),
     };
+    if let Some(n) = settings.beside.keys().find(|n| settings.hosts.contains(*n)) {
+        return Err(format!("BESIDE: {n} is the game's own name already"));
+    }
     let site = Arc::new(site::Site::read(&place("SITE", "site"), &settings.packs, on("ART"), &offer)?);
     let data = place("DATA", "data");
     let cabinet = store::Cabinet::open(&data).map_err(|e| format!("Cannot keep a world in {}: {e}", data.display()))?;
@@ -142,9 +148,10 @@ fn run(port: u16) -> Result<(), String> {
     // a machine without IPv6 has the second
     let tcp = TcpListener::bind(("::", port)).or_else(|_| TcpListener::bind(("0.0.0.0", port))).map_err(|e| format!("Port {port}: {e}"))?;
     println!(
-        "Saltpine {} on http://localhost:{port} · answers to {}{}{}{}{}{}{}",
+        "Saltpine {} on http://localhost:{port} · answers to {}{}{}{}{}{}{}{}",
         site.build,
         settings.hosts.iter().cloned().collect::<Vec<_>>().join(", "),
+        if settings.beside.is_empty() { String::new() } else { format!(" · minds the door of {}", settings.beside.keys().cloned().collect::<Vec<_>>().join(", ")) },
         if settings.from.is_empty() { String::new() } else { format!(" · from {}", list("FROM").join(",")) },
         if word.is_empty() { "" } else { " · asks for its word" },
         if !admin.is_empty() { " · has admins" } else if word.is_empty() { "" } else { " · worlds are locked: set ADMIN, another word, for whoever looks after them" },

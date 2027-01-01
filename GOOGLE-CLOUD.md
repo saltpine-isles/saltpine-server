@@ -17,6 +17,8 @@ It asks you to choose two words: one your friends enter once, and one for admins
 
 **With a name of your own:** `bash google-cloud.sh islands.example.org`, then add the DNS record it prints (type A). https starts by itself once the name leads there.
 
+**A second game on the same machine:** [A Place for Everything](https://saltpine-isles.github.io/a-place-for-everything-web/), a cozy house to tidy up together, fits beside Saltpine at no extra cost. It needs a name of its own, so both names go to the script: `bash google-cloud.sh islands.example.org house.example.org`. Point the second name at the same address, then `reset`. It sits behind the same door: the same word, entered once for each name. We tried this on a machine at home and not yet on Google's. To take it away again: `gcloud compute instances remove-metadata saltpine --zone us-east1-b --keys house-on-the-web`, then `reset`; its houses stay on the disk.
+
 **When there is a new version** your server does not change by itself. It fetches the newest one whenever the machine starts, so you choose the moment: `reset`, below. The world is kept, and people can go on playing the old version while the new one is built.
 
 **A machine from before there were admins** needs the script once more: fetch it again and run it the same way as the first time, with the name if you gave one. It asks for the admins' word, tells the machine how the new version starts, and changes nothing else. Then `reset`. Until then worlds can be played but not started, loaded or saved.

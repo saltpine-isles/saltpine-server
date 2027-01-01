@@ -40,6 +40,7 @@ and run `docker compose up -d` again. Players open `http://gamebox.local:8742`, 
 | `WORD` | A word everybody has to enter once: twelve letters or more on the internet, and one you use nowhere else. Without one there is no login at all |
 | `ADMIN` | A second word, for whoever looks after the worlds: starting, loading, saving, renaming, deleting and downloading them. It is entered under **World**, or at the door instead of `WORD`, and holds for half a day in that browser. An admin can also open any company. With `WORD` and no `ADMIN`, nobody can touch the worlds; with neither, everybody can |
 | `PROXY=1` | It stands behind a proxy of yours: take visitors' addresses from the last entry of `X-Forwarded-For` |
+| `BESIDE` | Names of other programs behind the same proxy, with commas, each with a title if you like: `tea.example.org=Tea Party`. For them this server only minds the door, with the same words. See below |
 | `OFFER` | What there is besides the board: `above,walk,workshop,wardrobe`. Also `games` |
 | `ART=0` | The base game alone, without the art part and its license |
 | `FOG=0` | One chart for everybody, as it was before. Turning fog off forgets the separate charts |
@@ -49,6 +50,30 @@ and run `docker compose up -d` again. Players open `http://gamebox.local:8742`, 
 | `OPEN_PORT` | Another port than 8742 |
 
 **On the internet**, put it behind a proxy that does https, such as Caddy, and set `WORD`, `ADMIN`, `PROXY=1` and `HOSTS`. Give it a name of its own that nothing else uses, and let nobody reach its port but the proxy. Everybody who gets in can found companies and change any design, so share the word with friends only, and `ADMIN` with hardly anybody. Nothing stops somebody from founding a second company to see another corner of the sea.
+
+**Something else behind the same door.** A program of yours without a login can use this one. With `BESIDE` set, let the proxy ask here about every request for that name, and send what is posted to `/enter` here. This is for Caddy, with the other program at `tea:8080`:
+
+```
+tea.example.org {
+	@enter {
+		method POST
+		path /enter
+	}
+	handle @enter {
+		reverse_proxy saltpine:8742
+	}
+	handle {
+		forward_auth saltpine:8742 {
+			uri /
+		}
+		reverse_proxy tea:8080 {
+			header_up -Cookie
+		}
+	}
+}
+```
+
+People enter the word once for each name. The other program is not told who is an admin. Nobody may be able to reach it but the proxy, and while this server is down nobody gets in there either.
 
 **No computer that can stay on?** [GOOGLE-CLOUD.md](GOOGLE-CLOUD.md) sets up a server of your own on Google's free machine, https included. We have done it once, with a domain; the page says what has not been tried yet.
 

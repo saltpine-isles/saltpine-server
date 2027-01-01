@@ -81,6 +81,21 @@ on=await start({WORD:'periwinkle',ADMIN:'marmalade'})
  on=await start({ADMIN:'marmalade'});l=await (await fetch(at+'/api/worlds')).json();assert.deepEqual([l.admin,l.admins],[false,true],'no word for players: they walk in, and are only players');await on.stop()
 }
 on=await start({FROM:'10.0.0.0/8',PROXY:'1'});assert.equal((await raw('/',{Host:'localhost','X-Forwarded-For':'10.1.2.3, 8.8.8.8'})).status,403);assert.equal((await raw('/',{Host:'localhost','X-Forwarded-For':'8.8.8.8, 10.1.2.3'})).status,200);await on.stop()
+// --- the door of another program behind the same proxy: the same word, and nothing of this game
+on=await start({WORD:'periwinkle',ADMIN:'marmalade',PROXY:'1',BESIDE:'Tea.example=Tea & <Cake>, plain.example'})
+{const ask=(uri,h={})=>raw('/',{Host:'tea.example','X-Forwarded-For':'9.9.9.1','X-Forwarded-Uri':uri,...h}),say=(word,to='',from='9.9.9.1',h={})=>raw('/enter'+to,{Host:'tea.example',Origin:'https://tea.example','X-Forwarded-For':from,'Content-Type':'application/x-www-form-urlencoded',...h},'POST','word='+word)
+ let r=await ask('/?room=ours');assert.equal(r.status,401);assert.match(r.text,/<title>Tea &amp; &lt;Cake><.title>/);assert.match(r.text,/action="\/enter\?to=%2F%3Froom%3Dours"/);assert.doesNotMatch(r.text,/Saltpine/)
+ for(const u of ['/','//evil.example','/"><b>','/enter','https://evil.example/'])assert.match((await ask(u)).text,/action="\/enter">/,u)
+ r=await ask('/api/room/ours?key=abc');assert.equal(r.status,401);assert.doesNotMatch(r.text,/form/)
+ assert.equal((await raw('/',{Host:'plain.example'})).status,401);assert.equal((await raw('/',{Host:'other.example'})).status,403)
+ r=await say('wrong','?to=%2F%3Froom%3Dours');assert.equal(r.status,401);assert.match(r.text,/to=%2F%3Froom%3Dours/,'a wrong word forgets nothing')
+ assert.equal((await say('periwinkle','','9.9.9.1',{Origin:'https://localhost'})).status,403,'the word comes from that name’s own page')
+ r=await say('periwinkle','?to=%2F%3Froom%3Dours');assert.equal(r.status,303);assert.equal(r.headers.location,'/?room=ours');assert.match(r.headers['set-cookie'][0],/^__Host-saltpine=[0-9a-f]{64}; Path=\/; HttpOnly/);const Cookie=r.headers['set-cookie'][0].split(';')[0]
+ for(const t of ['//evil.example','https://evil.example','%2F%2Fevil.example','/%5Cevil.example','/%0d%0aX:y'])assert.equal((await say('periwinkle','?to='+t)).headers.location,'/',t)
+ for(const p of ['/','/api/worlds','/api/hello','/js/config.mjs','/api/events']){const r=await raw(p,{Host:'tea.example',Cookie});assert.equal(r.status,204,p);assert.equal(r.text,'');assert.equal(r.headers['set-cookie'],undefined)}
+ assert.equal((await say('marmalade')).status,303);for(let k=0;k<12;k++)await say('no','','9.9.9.2');assert.equal((await say('periwinkle','','9.9.9.2')).status,429)
+}
+await on.stop();await assert.rejects(start({BESIDE:'localhost'}))
 // --- the base game alone
 on=await start({ART:'0',SEA:'2'});assert.equal((await (await fetch(at+'/api/worlds')).json()).most,2);assert.match(await (await fetch(at+'/js/config.mjs')).text(),/^export const art=null$/m);for(const p of ['/walk','/art/LICENSE.md'])assert.equal((await fetch(at+p)).status,404,p);assert.equal((await fetch(at+'/api/worlds')).status,200);await on.stop()
 // --- fog, and whose company is whose: two browsers, each with its own cookie

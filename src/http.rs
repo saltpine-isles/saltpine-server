@@ -164,8 +164,11 @@ impl Server {
         }
         r.with("X-Content-Type-Options", "nosniff").with("Referrer-Policy", "same-origin").with("Cross-Origin-Opener-Policy", "same-origin").with("Cross-Origin-Resource-Policy", "same-origin")
     }
-    fn door_page(&self, status: u16, ask: &str) -> Response {
-        Response::new(status, HTML, Body::Text(format!(r#"<!doctype html><meta charset=utf-8><meta name=viewport content="width=device-width"><title>Saltpine Isles</title><style>body{{font:18px system-ui;background:#17414f;color:#f3ead2;display:grid;place-items:center;min-height:90vh}}form{{display:grid;gap:12px;max-width:20em}}input,button{{font:inherit;padding:8px}}</style><form method=post action="/enter"><b>Saltpine Isles</b><label for=w>{ask}</label><input id=w name=word type=password autofocus required><button>Enter</button></form>"#)))
+    /// `title`: what is behind this door. `to`: where they were going, and land once they are in
+    fn door_page(&self, status: u16, ask: &str, title: &str, to: &str) -> Response {
+        let title = title.replace('&', "&amp;").replace('<', "&lt;");
+        let to: String = if to == "/" { String::new() } else { to.bytes().fold("?to=".into(), |o, b| if b.is_ascii_alphanumeric() { o + &(b as char).to_string() } else { format!("{o}%{b:02X}") }) };
+        Response::new(status, HTML, Body::Text(format!(r#"<!doctype html><meta charset=utf-8><meta name=viewport content="width=device-width"><title>{title}</title><style>body{{font:18px system-ui;background:#17414f;color:#f3ead2;display:grid;place-items:center;min-height:90vh}}form{{display:grid;gap:12px;max-width:20em}}input,button{{font:inherit;padding:8px}}</style><form method=post action="/enter{to}"><b>{title}</b><label for=w>{ask}</label><input id=w name=word type=password autofocus required><button>Enter</button></form>"#)))
             .with("Content-Security-Policy", SHUT)
     }
     /// Where somebody comes from: with a proxy in front, what it says, and it adds to the end of the list
@@ -177,7 +180,9 @@ impl Server {
     fn answer(&self, wire: &mut Wire, r: Request, at: IpAddr, role: Option<Role>) -> Result<Out, End> {
         let set = &self.settings;
         let name = r.header("host").unwrap_or("").to_ascii_lowercase();
-        if !set.hosts.contains(without_port(&name)) {
+        // another program of this proxy's, which asks here whether somebody may come in (forward_auth in Caddy)
+        let beside = set.beside.get(without_port(&name));
+        if beside.is_none() && !set.hosts.contains(without_port(&name)) {
             return Ok(no(403, "This server does not go by that name. Whoever runs it can add it to HOSTS.").into());
         }
         let from = self.from(&r, at);
@@ -189,9 +194,10 @@ impl Server {
             "POST" => true,
             _ => return Ok(no(404, "Missing").into()),
         };
-        if r.path == "/api/hello" {
+        if r.path == "/api/hello" && beside.is_none() {
             return Ok(Response::new(200, "application/json", Body::Text("{\"saltpine\":true}".into())).into());
         }
+        let title = beside.map_or("Saltpine Isles", |t| t);
         // orders come from this server's own pages, never from another site a player has open
         if post {
             let o = r.header("origin").unwrap_or("");
@@ -201,23 +207,30 @@ impl Server {
         }
         if r.path == "/enter" && post && !self.door.open() {
             // the game's own page asks for the admins' word and says so (link.mjs); at the door either will do
+            let to = r.asks("to");
+            let to = to.as_deref().filter(|t| beside.is_some() && is_way(t)).unwrap_or("/");
             let said = self.door.hear(from, r.asks("as").as_deref() == Some("admin"), || field(&wire.body(500, Duration::from_secs(5)).ok()?, "word"));
             return Ok(match said {
                 Some(Said::Right(role)) => {
-                    let mut out = Response::new(303, PLAIN, Body::None).with("Location", "/").with("Set-Cookie", self.bake("saltpine", self.door.pass(Role::Player)));
+                    let mut out = Response::new(303, PLAIN, Body::None).with("Location", to).with("Set-Cookie", self.bake("saltpine", self.door.pass(Role::Player)));
                     if role == Role::Admin {
                         out = out.with("Set-Cookie", self.bake("saltpine-admin", self.door.pass(Role::Admin)));
                     }
                     out
                 }
-                Some(Said::Wrong) => self.door_page(401, "That is not the word. Try again"),
-                Some(Said::TooOften) => self.door_page(429, "Too many tries. Wait half a minute and try again"),
-                None => self.door_page(400, "This server asks for its word"),
+                Some(Said::Wrong) => self.door_page(401, "That is not the word. Try again", title, to),
+                Some(Said::TooOften) => self.door_page(429, "Too many tries. Wait half a minute and try again", title, to),
+                None => self.door_page(400, "This server asks for its word", title, to),
             }.into());
         }
         let Some(role) = role else {
-            return Ok(if r.path.starts_with("/api/") { no(401, "This server asks for its word") } else { self.door_page(401, "This server asks for its word") }.into());
+            // what they asked the program beside for, as the proxy tells it
+            let to = beside.and_then(|_| r.last_header("x-forwarded-uri")).filter(|t| is_way(t)).unwrap_or("/");
+            return Ok(if r.path.starts_with("/api/") || to.starts_with("/api/") { no(401, "This server asks for its word") } else { self.door_page(401, "This server asks for its word", title, to) }.into());
         };
+        if beside.is_some() {
+            return Ok(Response::new(204, PLAIN, Body::None).into());
+        }
         // --- from here on it is somebody with the word --------------------------------------------------------------------
         self.inside(wire, r, from, post, role)
     }
@@ -319,6 +332,10 @@ impl Server {
         }
     }
 }
+/// A page of the same place and nothing else: no other website, no tricks with it, and not the door itself
+fn is_way(t: &str) -> bool {
+    t.len() <= 200 && t.starts_with('/') && !t.starts_with("//") && !t.starts_with("/enter") && t.bytes().all(|b| b.is_ascii_alphanumeric() || b"/?=&._-".contains(&b))
+}
 /// folders and one file of small letters, digits and dashes
 fn is_pack_file(f: &str) -> bool {
     let word = |w: &str| !w.is_empty() && w.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
@@ -332,6 +349,10 @@ mod tests {
     fn names() {
         for (n, w) in [("localhost:8742", "localhost"), ("[::1]:80", "[::1]"), ("[::1]", "[::1]"), ("a.b", "a.b"), ("a:", "a:")] {
             assert_eq!(without_port(n), w);
+        }
+        assert!(is_way("/") && is_way("/?room=ours&x=1"));
+        for bad in ["", "//a.b", "/\\a.b", "https://a.b", "a", "/a b", "/\r\nX: y", "/\"><script>", "/%2f", "/enter"] {
+            assert!(!is_way(bad), "{bad}");
         }
         assert!(is_pack_file("art/a-1.webp") && is_pack_file("pack.json"));
         for bad in ["../a.json", "a/../b.png", ".json", "a//b.png", "A.png", "a.txt", "%2e%2e/a.json"] {

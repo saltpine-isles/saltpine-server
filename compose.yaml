@@ -5,7 +5,7 @@ services:
     build: .
     restart: unless-stopped
     ports: ["${OPEN_ON:-127.0.0.1}:${OPEN_PORT:-8742}:8742"]
-    environment: [HOSTS, FROM, WORD, ADMIN, PROXY, OFFER, BRING, SEA, FOG, TAKE, ART]
+    environment: [HOSTS, FROM, WORD, ADMIN, PROXY, BESIDE, OFFER, BRING, SEA, FOG, TAKE, ART]
     volumes:
       - world:/data
       - ./packs:/app/packs:ro
