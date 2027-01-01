@@ -16,7 +16,7 @@ To update: `git pull --recurse-submodules`, then `docker compose up -d --build` 
 
 ## Fog, and whose company is whose
 
-Every company has a chart of its own. You see the islands, towns and ships where your own ships have been, and nothing of what others have found. A place once charted stays in sight for good. The Great Beacon is the exception: wherever it is laid, everyone sees it.
+Every company has a chart of its own. You see the islands, towns and ships where your own ships have been, and nothing of what others have found. A place once charted stays in sight for good. The Great Beacon is the exception: wherever it is laid, everyone sees it. Once it shines, companies can build lighthouses on far shores, and each one that is lit clears the fog around it for everybody.
 
 A company belongs to the browser that founded it. That browser always comes back to it. Under **Company → Passcode** you choose two of 24 pictures; whoever picks the same two in the same order can play the company in another browser, and so can you if yours forgets. Changing them sends every other browser out. After three wrong tries a company listens to nobody for a while, longer each time, up to ten minutes. As long as no pictures are chosen, only an admin can let another browser in.
 
